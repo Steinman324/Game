@@ -85,7 +85,7 @@ export function castWalls(player, mapState, textures) {
     let wallX = 0, doorHit = false;
 
     // DDA loop
-    for (let depth = 0; depth < Config.MAX_DEPTH; depth++) {
+    for (let depth = 0; depth < Config.MAP_WIDTH + Config.MAP_HEIGHT; depth++) {
       if (sideDistX < sideDistY) { sideDistX += deltaDistX; mapX += stepX; side = 0; }
       else                       { sideDistY += deltaDistY; mapY += stepY; side = 1; }
 
