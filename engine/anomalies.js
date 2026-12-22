@@ -131,7 +131,7 @@ export function findScanTarget(anomalies, player, mapState) {
     for (const p of points) {
       const dx = p.x - player.x, dy = p.y - player.y;
       const dist = Math.sqrt(dx * dx + dy * dy);
-      if (dist > Config.SCAN_RANGE || dist < 0.8) continue;
+      if (dist > Config.SCAN_RANGE || dist < (a.type === 'ECHO' ? 2 : 0.8)) continue;
 
       // Angle check: is it within the scan cone?
       const dot = (dx / dist) * player.dirX + (dy / dist) * player.dirY;
@@ -154,11 +154,11 @@ export function buildAnomalySprites(anomalies, player, textures, totalTime) {
       // Ghost trail: each non-null trail entry becomes a translucent sprite
       for (let i = 0; i < Config.ECHO_TRAIL_LENGTH; i++) {
         const pos = a.trail[i];
-        if (!pos || Math.hypot(pos.x - player.x, pos.y - player.y) < 0.8) continue;
+        if (!pos || Math.hypot(pos.x - player.x, pos.y - player.y) < 2) continue;
         // Older entries are more faded
         const age = ((a.trailHead - i + Config.ECHO_TRAIL_LENGTH) % Config.ECHO_TRAIL_LENGTH);
         const alpha = Math.max(0, 1 - age / Config.ECHO_TRAIL_LENGTH);
-        sprites.push({ x: pos.x, y: pos.y, texture: textures.echo, alpha: alpha * 0.7, scale: 0.7, lift: 0.1 });
+        sprites.push({ x: pos.x, y: pos.y, texture: textures.echo, alpha: alpha * 0.45, scale: 0.7, lift: 0.1 });
       }
       continue;
     }

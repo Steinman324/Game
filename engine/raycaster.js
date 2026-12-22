@@ -102,6 +102,8 @@ export function castWalls(player, mapState, textures) {
       if (cellType === Config.CELL_DOOR) {
         // Classic Wolf3D door: test at midpoint of cell
         const halfDist = side === 0 ? sideDistX - deltaDistX * 0.5 : sideDistY - deltaDistY * 0.5;
+        // Ray leaves the cell sideways before reaching the door: it hits the jamb instead
+        if ((side === 0 ? sideDistY : sideDistX) < halfDist) continue;
         let wx = side === 0 ? py + halfDist * rayDirY : px + halfDist * rayDirX;
         wx -= Math.floor(wx);
         const door = doors[`${mapX},${mapY}`];
