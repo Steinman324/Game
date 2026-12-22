@@ -61,8 +61,8 @@ function castPlanes(player, textures, horizon) {
 
 export function castWalls(player, mapState, textures) {
   const { grid, doors } = mapState;
-  const { x: px, y: py, dirX, dirY, planeX, planeY, bobAmount } = player;
-  const bob = Math.round(bobAmount);
+  const { x: px, y: py, dirX, dirY, planeX, planeY, bobAmount, pitch } = player;
+  const bob = Math.round(bobAmount + pitch);
   castPlanes(player, textures, HH + bob);
   const T = Config.TEX_SIZE;
 

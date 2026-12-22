@@ -251,6 +251,7 @@ export function drawMenu(ctx, hasSave) {
   panel(ctx, 'LIMINAL', [
     'a spatial exploration', '',
     'WASD  move        Mouse / arrows  look',
+    'R / F  look up and down',
     'Hold E  scan      E  read, use lift',
     'L  data log       P  pause', '', '',
     hasSave ? 'CLICK to continue      N for a new game' : 'CLICK to begin',

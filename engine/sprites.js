@@ -31,7 +31,7 @@ export function drawSpritesToBuffer(player, sprites) {
     const sH = Math.abs(Math.floor(H / transformY)) * scale;
     const sW = sH;
 
-    const midY = H / 2 + Math.round(player.bobAmount) + (s.lift ?? 0) * H / transformY;
+    const midY = H / 2 + Math.round(player.bobAmount + player.pitch) + (s.lift ?? 0) * H / transformY;
     const drawStartY = Math.max(0,     Math.floor(midY - sH / 2));
     const drawEndY   = Math.min(H - 1, Math.floor(midY + sH / 2));
     const drawStartX = Math.max(0,     Math.floor(screenX - sW / 2));

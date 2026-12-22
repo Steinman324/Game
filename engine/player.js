@@ -13,6 +13,7 @@ export function createPlayer() {
     signal: Config.MAX_SIGNAL,
     anchorX: Config.PLAYER_START_X,
     anchorY: Config.PLAYER_START_Y,
+    pitch: 0,
     bobTimer: 0,
     bobAmount: 0,
     isMoving: false,
@@ -42,6 +43,11 @@ export function updatePlayer(player, mapState, delta) {
     - (InputState.turnLeft  ? 1 : 0) * Config.PLAYER_ROT_SPEED * delta;
 
   if (rot !== 0) rotate(player, rot);
+
+  const look = -InputState.mouseDY * 0.8
+    + ((InputState.lookUp ? 1 : 0) - (InputState.lookDown ? 1 : 0)) * Config.PITCH_KEY_SPEED * delta;
+  InputState.mouseDY = 0;
+  player.pitch = Math.max(-Config.MAX_PITCH, Math.min(Config.MAX_PITCH, player.pitch + look));
 
   const speed = Config.PLAYER_SPEED * delta;
   let mx = 0, my = 0;

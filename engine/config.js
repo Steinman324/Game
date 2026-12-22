@@ -7,6 +7,8 @@ export const Config = {
   PLAYER_SPEED: 3.5,
   PLAYER_ROT_SPEED: 2.2,
   MOUSE_SENSITIVITY: 0.0018,
+  MAX_PITCH: 200,          // screen pixels the horizon can shift
+  PITCH_KEY_SPEED: 320,
   PLAYER_COLLISION_RADIUS: 0.28,
   FOV_PLANE: 0.66,
   PLAYER_START_X: 2.5,

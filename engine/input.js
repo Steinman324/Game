@@ -11,6 +11,9 @@ export const InputState = {
   confirm:     false,     // [Enter]
   escape:      false,     // [Esc]
   mouseDX:     0,
+  mouseDY:     0,
+  lookUp:      false,
+  lookDown:    false,
   pointerLocked: false,
 
   _logConsumed:     false,
@@ -30,6 +33,8 @@ function onKeyDown(e) {
     case 'ArrowLeft':               InputState.turnLeft     = true; break;
     case 'ArrowRight':              InputState.turnRight    = true; break;
     case 'KeyE':                    InputState.scanHeld     = true; break;
+    case 'KeyR':                    InputState.lookUp       = true; break;
+    case 'KeyF':                    InputState.lookDown     = true; break;
     case 'KeyL':
       if (!InputState._logConsumed) InputState.logToggle = true;
       break;
@@ -51,6 +56,8 @@ function onKeyUp(e) {
     case 'ArrowLeft':               InputState.turnLeft    = false; break;
     case 'ArrowRight':              InputState.turnRight   = false; break;
     case 'KeyE':                    InputState.scanHeld    = false; break;
+    case 'KeyR':                    InputState.lookUp      = false; break;
+    case 'KeyF':                    InputState.lookDown    = false; break;
     case 'KeyL':
       InputState.logToggle = false;
       InputState._logConsumed = false;
@@ -76,7 +83,9 @@ function onMouseDown(e) {
 }
 
 function onMouseMove(e) {
-  if (InputState.pointerLocked) InputState.mouseDX += e.movementX;
+  if (!InputState.pointerLocked) return;
+  InputState.mouseDX += e.movementX;
+  InputState.mouseDY += e.movementY;
 }
 
 function onPointerLockChange() {

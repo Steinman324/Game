@@ -113,6 +113,7 @@ function play(delta, keys) {
   if (keys.has('KeyL')) { state = 'LOG'; return; }
 
   InputState.mouseDX *= settings.sensitivity;
+  InputState.mouseDY *= settings.sensitivity;
   updatePlayer(player, mapState, delta);
   updateAnchor(player, mapState);
   updateDoors(mapState, player, delta);
@@ -188,7 +189,7 @@ function update(delta) {
       if (go) { clearSave(); hasSave = false; newGame(); state = 'MENU'; }
       break;
   }
-  if (state !== 'PLAYING') { InputState.mouseDX = 0; InputState.scanHeld = false; }
+  if (state !== 'PLAYING') { InputState.mouseDX = 0; InputState.mouseDY = 0; InputState.scanHeld = false; }
 }
 
 function render() {
