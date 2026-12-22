@@ -14,6 +14,7 @@ export function createPlayer() {
     anchorX: Config.PLAYER_START_X,
     anchorY: Config.PLAYER_START_Y,
     pitch: 0,
+    lookIdle: 0,
     bobTimer: 0,
     bobAmount: 0,
     isMoving: false,
@@ -58,6 +59,12 @@ export function updatePlayer(player, mapState, delta) {
   if (InputState.strafeRight) { mx -= player.dirY * speed; my += player.dirX * speed; }
 
   player.isMoving = (mx !== 0 || my !== 0);
+  // Drift back to level while walking, once the player stops looking up or down
+  player.lookIdle = look === 0 ? player.lookIdle + delta : 0;
+  if (player.isMoving && player.lookIdle > Config.PITCH_RETURN_DELAY) {
+    player.pitch *= Math.exp(-Config.PITCH_RETURN_RATE * delta);
+  }
+
   if (player.isMoving) {
     tryMove(player, mapState, player.x + mx, player.y + my);
     player.bobTimer += delta * 8;
