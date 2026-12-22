@@ -72,6 +72,7 @@ export const Config = {
   CELL_BIO: 3,
   CELL_SYMBOL: 4,
   CELL_DOOR: 9,
+  CELL_GATE: 5,
 
   // Door states
   DOOR_CLOSED: 0,

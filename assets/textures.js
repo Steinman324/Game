@@ -143,9 +143,30 @@ const resonator = sprite((u, v) => {
   return [80 + core * 170, 220 + core * 35, 215 + core * 40, 255 * Math.min(1, ring + spoke + core + halo)];
 });
 
+function shutter(x, y) {
+  const slat = y % 16;
+  const eye = Math.abs(Math.hypot((x - S / 2) / 2, y - S / 2) - 9) < 1.6 || Math.hypot(x - S / 2, y - S / 2) < 4;
+  if (eye) return [150, 240, 228];
+  return shade(66, 70, 82, grain(x, y) + (slat < 2 ? -34 : slat < 5 ? 22 : 0));
+}
+
+const paper = sprite((u, v) => {
+  if (Math.abs(u) > 0.3 || v < 0.25 || v > 0.95) return [120, 230, 215, 90 * glow(Math.hypot(u, v - 0.6), 0.75)];
+  const line = Math.abs(u) < 0.22 && Math.floor((v + 1) * 16) % 3 === 0;
+  return line ? [60, 90, 96, 255] : [205, 232, 228, 255];
+});
+
+const lift = sprite((u, v) => {
+  const frame = Math.abs(u) > 0.42 && Math.abs(u) < 0.52;
+  const arrow = Math.abs(v - 0.05 - (0.22 - Math.abs(u))) < 0.07 && Math.abs(u) < 0.26;
+  if (frame || arrow) return [110, 240, 220, 255];
+  return [80, 200, 190, Math.abs(u) < 0.42 ? 45 : 0];
+});
+
 export function loadTextures() {
   return {
-    walls: [null, make(concrete), make(tealPanel), make(bioVein), make(symbolPanel)],
+    walls: [null, make(concrete), make(tealPanel), make(bioVein), make(symbolPanel), make(shutter)],
+    document: paper, lift,
     door: make(door),
     floor: make(floor),
     ceiling: make(ceiling),

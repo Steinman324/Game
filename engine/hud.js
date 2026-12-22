@@ -234,51 +234,63 @@ export function drawDisplacedOverlay(ctx, progress) {
 
 // ── overlay screens ───────────────────────────────────────────────────────────
 
-export function drawMenu(ctx) {
-  ctx.fillStyle = '#060810';
+function panel(ctx, title, lines) {
+  ctx.fillStyle = 'rgba(4,8,12,0.93)';
   ctx.fillRect(0, 0, W, H);
-
-  // Subtle vignette
-  const vg = ctx.createRadialGradient(W/2, H/2, H*0.1, W/2, H/2, H*0.85);
-  vg.addColorStop(0, 'rgba(0,0,0,0)');
-  vg.addColorStop(1, 'rgba(0,0,0,0.7)');
-  ctx.fillStyle = vg;
-  ctx.fillRect(0, 0, W, H);
-
-  // Title
-  ctx.shadowColor = '#3ecece';
-  ctx.shadowBlur = 28;
-  ctx.fillStyle = '#7ececa';
-  ctx.font = 'bold 58px monospace';
   ctx.textAlign = 'center';
-  ctx.fillText('LIMINAL', W/2, H/2 - 80);
+  ctx.fillStyle = '#7ececa';
+  ctx.font = 'bold 30px monospace';
+  ctx.fillText(title, W / 2, 80);
+  ctx.font = '13px monospace';
+  ctx.fillStyle = '#9ac4c2';
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, 130 + i * 22));
+  ctx.textAlign = 'left';
+}
 
-  ctx.shadowBlur = 6;
-  ctx.fillStyle = '#3d6e6e';
-  ctx.font = '15px monospace';
-  ctx.fillText('a spatial exploration', W/2, H/2 - 44);
+export function drawMenu(ctx, hasSave) {
+  panel(ctx, 'LIMINAL', [
+    'a spatial exploration', '',
+    'WASD  move        Mouse / arrows  look',
+    'Hold E  scan      E  read, use lift',
+    'L  data log       P  pause', '', '',
+    hasSave ? 'CLICK to continue      N for a new game' : 'CLICK to begin',
+  ]);
+}
 
-  ctx.strokeStyle = 'rgba(126,206,202,0.2)';
-  ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(W/2-120, H/2-26); ctx.lineTo(W/2+120, H/2-26); ctx.stroke();
+export function drawPause(ctx, settings) {
+  panel(ctx, 'PAUSED', [
+    `Volume  ${Math.round(settings.volume * 100)}%        - / +`,
+    `Mouse sensitivity  ${settings.sensitivity.toFixed(1)}x        [ / ]`, '',
+    'N  new game (erases your save)', '',
+    'P or click to resume',
+  ]);
+}
 
-  ctx.shadowBlur = 0;
+export function drawDocument(ctx, doc) {
+  panel(ctx, doc.title, []);
+  ctx.font = '14px monospace';
+  ctx.fillStyle = '#d5ece9';
+  let y = 140;
+  for (const para of doc.text.split('\n')) {
+    let line = '';
+    for (const word of para.split(' ')) {
+      const test = line ? `${line} ${word}` : word;
+      if (line && ctx.measureText(test).width > W - 120) { ctx.fillText(line, 60, y); y += 22; line = word; }
+      else line = test;
+    }
+    ctx.fillText(line, 60, y);
+    y += 22;
+  }
   ctx.fillStyle = '#5a8c8a';
-  ctx.font = '12px monospace';
-  const lines = [
-    'WASD / Arrow Keys  —  Move',
-    'Mouse  —  Look (click to lock)',
-    '[E] Hold  —  Scan anomaly',
-    '[L]  —  Data log',
-    '[Esc]  —  Release mouse',
-  ];
-  lines.forEach((l, i) => ctx.fillText(l, W/2, H/2 + 10 + i * 20));
+  ctx.fillText('E or click to close', 60, H - 30);
+}
 
-  ctx.shadowColor = '#7ececa';
-  ctx.shadowBlur = 10;
-  ctx.fillStyle = '#c8f0ee';
-  ctx.font = 'bold 18px monospace';
-  ctx.fillText('CLICK  to begin', W/2, H/2 + 138);
+export function drawPrompt(ctx, text) {
+  ctx.font = '12px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#e2fbf8';
+  ctx.shadowColor = '#000'; ctx.shadowBlur = 4;
+  ctx.fillText(text, W / 2, H / 2 + 56);
   ctx.shadowBlur = 0;
   ctx.textAlign = 'left';
 }
@@ -305,10 +317,9 @@ export function drawWin(ctx) {
 
 // ── main HUD draw (called after commitFrame) ──────────────────────────────────
 
-export function drawHUD(ctx, player, anomalies, mapState, scanProgress, scanTarget, logEntries) {
+export function drawHUD(ctx, player, anomalies, mapState, scanProgress, scanTarget, logEntries, found) {
   drawMinimap(ctx, player, mapState, anomalies);
   drawSignalBar(ctx, player);
-  const found = new Set(anomalies.filter(a => a.scanned).map(a => a.type));
   drawDataCounter(ctx, found.size, 4, found);
   drawCompass(ctx, player);
   drawScanReticle(ctx, scanProgress, scanTarget);

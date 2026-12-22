@@ -1,11 +1,10 @@
 import { Config } from './config.js';
-import { ANOMALY_CONFIGS } from './map.js';
 import { isWall, getCell } from './map.js';
 
 // ── factory ────────────────────────────────────────────────────────────────────
 
-export function createAnomalies() {
-  return ANOMALY_CONFIGS.map((cfg, i) => {
+export function createAnomalies(configs) {
+  return configs.map((cfg, i) => {
     const base = {
       id: i,
       type: cfg.type,
@@ -20,7 +19,7 @@ export function createAnomalies() {
         return { ...base, anchorX: cfg.anchorX, anchorY: cfg.anchorY,
                  orbitAngle: cfg.orbitAngle ?? 0 };
       case 'OBSERVER':
-        return { ...base, facingAngle: cfg.facingAngle ?? 0 };
+        return { ...base, facingAngle: cfg.facingAngle ?? 0, range: cfg.range ?? Config.OBSERVER_RANGE };
       case 'ECHO': {
         const trail = new Array(Config.ECHO_TRAIL_LENGTH).fill(null);
         return { ...base, trail, trailHead: 0, sampleTimer: 0 };
@@ -85,7 +84,7 @@ function updateWanderer(a, player, mapState, delta, totalTime) {
 function updateObserver(a, player, mapState, delta) {
   const dx = player.x - a.x, dy = player.y - a.y;
   const dist = Math.sqrt(dx * dx + dy * dy);
-  const inRange = dist < Config.OBSERVER_RANGE;
+  const inRange = dist < a.range;
   const los = inRange && hasLoS(a.x, a.y, player.x, player.y, mapState);
 
   if (los) {

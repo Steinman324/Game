@@ -6,6 +6,7 @@ export const InputState = {
   turnLeft:    false,
   turnRight:   false,
   scanHeld:    false,     // [E] held
+  pressed:     [],        // one-shot key codes since last frame
   logToggle:   false,     // [L] pressed
   confirm:     false,     // [Enter]
   escape:      false,     // [Esc]
@@ -20,6 +21,7 @@ export const InputState = {
 let _canvas = null;
 
 function onKeyDown(e) {
+  if (!e.repeat) InputState.pressed.push(e.code);
   switch (e.code) {
     case 'KeyW': case 'ArrowUp':    InputState.forward      = true; break;
     case 'KeyS': case 'ArrowDown':  InputState.backward     = true; break;

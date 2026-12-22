@@ -2,6 +2,17 @@ let _ctx = null;
 let _droneOsc = null;
 let _droneGain = null;
 let _ready = false;
+let _master = null;
+let _volume = 0.7;
+const output = c => {
+  if (!_master) { _master = c.createGain(); _master.gain.value = _volume; _master.connect(c.destination); }
+  return _master;
+};
+
+export function setVolume(v) {
+  _volume = v;
+  if (_master) _master.gain.value = v;
+}
 
 function getAudioCtx() {
   if (_ctx) return _ctx;
@@ -18,7 +29,7 @@ function beep(freq, dur, type = 'sine', vol = 0.12, delay = 0) {
     const c = getAudioCtx(); if (!c) return;
     const osc = c.createOscillator();
     const gain = c.createGain();
-    osc.connect(gain); gain.connect(c.destination);
+    osc.connect(gain); gain.connect(output(c));
     osc.type = type;
     osc.frequency.setValueAtTime(freq, c.currentTime + delay);
     gain.gain.setValueAtTime(vol, c.currentTime + delay);
@@ -44,7 +55,7 @@ export function initAudio() {
       _droneGain.gain.value = 0.04;
       _droneOsc.connect(filter);
       filter.connect(_droneGain);
-      _droneGain.connect(c.destination);
+      _droneGain.connect(output(c));
       _droneOsc.start();
     } catch (e) {}
   };
@@ -83,7 +94,7 @@ export function playDisplacement() {
     const c = getAudioCtx(); if (!c) return;
     const osc = c.createOscillator();
     const gain = c.createGain();
-    osc.connect(gain); gain.connect(c.destination);
+    osc.connect(gain); gain.connect(output(c));
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(440, c.currentTime);
     osc.frequency.exponentialRampToValueAtTime(40, c.currentTime + 1.2);
