@@ -6,7 +6,7 @@ import { createPlayer, updatePlayer, updateAnchor, displace } from './engine/pla
 import { createAnomalies, updateAnomalies, findScanTarget, buildAnomalySprites } from './engine/anomalies.js';
 import { updateDoors } from './engine/doors.js';
 import { updateGate } from './engine/gate.js';
-import { castWalls, applyResonatorWarp, commitFrame } from './engine/raycaster.js';
+import { castWalls, applyResonatorPulse, commitFrame } from './engine/raycaster.js';
 import { drawSpritesToBuffer } from './engine/sprites.js';
 import { drawHUD, drawMenu, drawPause, drawDocument, drawPrompt, drawWin, drawDisplacedOverlay } from './engine/hud.js';
 import { createLog, addEntry, drawLogOverlay } from './engine/log.js';
@@ -199,7 +199,7 @@ function render() {
 
   const { documents, lift } = mapState.floor;
   castWalls(player, mapState, textures);
-  applyResonatorWarp(anomalies, player);
+  applyResonatorPulse(anomalies, player);
   drawSpritesToBuffer(player, [
     ...buildAnomalySprites(anomalies, player, textures, totalTime),
     ...documents.map(d => ({ x: d.x, y: d.y, texture: textures.document, scale: 0.5, lift: 0.2 })),

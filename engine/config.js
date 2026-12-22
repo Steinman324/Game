@@ -39,7 +39,6 @@ export const Config = {
   // Anomaly – Resonator
   RESONATOR_PULSE_HZ: 0.6,
   RESONATOR_RANGE: 7,
-  RESONATOR_WARP_AMT: 14,
 
   // Scan
   SCAN_RANGE: 6,

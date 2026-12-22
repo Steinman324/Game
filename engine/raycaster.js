@@ -9,8 +9,6 @@ export const frameBuf = new Uint8ClampedArray(W * H * 4);
 export const frameImgData = new ImageData(frameBuf, W, H);
 export const zBuffer = new Float32Array(W);
 
-// Reused column temp buffer for Resonator warp
-const _colTemp = new Uint8Array(H * 4);
 
 // ── lighting ───────────────────────────────────────────────────────────────────
 const FOG = [6, 13, 19];
@@ -177,49 +175,18 @@ export function castWalls(player, mapState, textures) {
   }
 }
 
-// ── Resonator warp — applied AFTER castWalls, BEFORE sprite draw ───────────────
+// ── Resonator pulse ────────────────────────────────────────────────────────────
+// A soft teal glow only: moving the geometry read as broken rendering.
 
-export function applyResonatorWarp(anomalies, player) {
+export function applyResonatorPulse(anomalies, player) {
   for (const a of anomalies) {
     if (a.type !== 'RESONATOR') continue;
-    const dx = a.x - player.x, dy = a.y - player.y;
-    const dist = Math.sqrt(dx * dx + dy * dy);
-    if (dist > Config.RESONATOR_RANGE) continue;
-
-    const invDet = 1 / (player.planeX * player.dirY - player.dirX * player.planeY);
-    const transformX = invDet * ( player.dirY * dx  - player.dirX * dy);
-    const transformY = invDet * (-player.planeY * dx + player.planeX * dy);
-    if (transformY <= 0.1) continue;
-
-    const screenX = Math.floor(W / 2 * (1 + transformX / transformY));
-    const influence = Math.max(1, Math.floor(W * 0.28 * (1 - dist / Config.RESONATOR_RANGE)));
-    const strength  = Config.RESONATOR_WARP_AMT * (1 - dist / Config.RESONATOR_RANGE);
-    const phase = a.pulsePhase;
-
-    for (let x = Math.max(0, screenX - influence); x < Math.min(W, screenX + influence); x++) {
-      const d = Math.abs(x - screenX) / influence;
-      const offset = Math.round(strength * (1 - d) * Math.sin(phase + x * 0.18));
-      if (offset === 0) continue;
-
-      // Copy column into temp buffer
-      for (let y = 0; y < H; y++) {
-        const si = (y * W + x) * 4;
-        const di = y * 4;
-        _colTemp[di]   = frameBuf[si];
-        _colTemp[di+1] = frameBuf[si+1];
-        _colTemp[di+2] = frameBuf[si+2];
-        _colTemp[di+3] = frameBuf[si+3];
-      }
-      // Write back shifted
-      for (let y = 0; y < H; y++) {
-        const srcY = Math.max(0, Math.min(H - 1, y - offset));
-        const si = srcY * 4;
-        const di = (y * W + x) * 4;
-        frameBuf[di]   = _colTemp[si];
-        frameBuf[di+1] = _colTemp[si+1];
-        frameBuf[di+2] = _colTemp[si+2];
-        frameBuf[di+3] = _colTemp[si+3];
-      }
+    const near = 1 - Math.hypot(a.x - player.x, a.y - player.y) / Config.RESONATOR_RANGE;
+    if (near <= 0) continue;
+    const glow = near * (0.5 + 0.5 * Math.sin(a.pulsePhase)) * 22;
+    for (let i = 0; i < frameBuf.length; i += 4) {
+      frameBuf[i + 1] += glow;
+      frameBuf[i + 2] += glow;
     }
   }
 }
