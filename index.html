@@ -44,6 +44,8 @@
     font-size:16px; color:#d46060; letter-spacing:3px; opacity:0; transition:opacity .4s;
     text-shadow:0 0 8px #000; }
 
+  #compass { position:absolute; right:28px; bottom:24px; }
+
   /* ----- Notifications ----- */
   #notify { position:absolute; top:70px; right:28px; z-index:30; }
   .notif { background:rgba(20,24,20,.92); border:1px solid #d4a820; color:#d4a820;
@@ -145,6 +147,11 @@
   <div id="heldItem"></div>
   <div id="prompt"></div>
   <div id="hudMsg"></div>
+  <svg id="compass" class="hidden" width="90" height="90" viewBox="-45 -45 90 90">
+    <circle r="40" fill="rgba(10,10,12,.6)" stroke="#c8a24a" stroke-width="3"/>
+    <g id="needle"><path d="M0,-32 L7,0 L-7,0 Z" fill="#c92a2a"/><path d="M0,32 L7,0 L-7,0 Z" fill="#d8d8d0"/></g>
+    <circle r="4" fill="#c8a24a"/>
+  </svg>
 </div>
 <div id="notify"></div>
 
@@ -529,6 +536,18 @@ function createMaterials() {
     red: paint(0xa02a20, 0.6),
     white: paint(0xd8d8d0, 0.5),
     stone: paint(0x5d5d66, 0.9),
+    hazard: decal(canvasTexture(512, 32, (ctx, w, h) => {
+      fill(ctx, '#c9a227', 0, 0, w, h);
+      ctx.fillStyle = '#181818';
+      for (let x = -h; x < w; x += 40) {
+        ctx.beginPath();
+        ctx.moveTo(x, h);
+        ctx.lineTo(x + h, 0);
+        ctx.lineTo(x + h + 20, 0);
+        ctx.lineTo(x + 20, h);
+        ctx.fill();
+      }
+    })),
   };
 }
 
@@ -599,7 +618,72 @@ function wall(x1, z1, x2, z2, material) {
   const x = (x1 + x2) / 2, z = (z1 + z2) / 2;
   const mesh = box(scene, w, Config.CEILING, d, material, x, Config.CEILING / 2, z);
   world.blockers.push(mesh);
+  // Skirting and top rail, parented to the wall so they disappear with it.
+  for (const [y, height] of [[-Config.CEILING / 2 + 0.09, 0.18], [Config.CEILING / 2 - 0.07, 0.14]]) {
+    box(mesh, w + 0.08, height, d + 0.08, MAT.darkSteel, 0, y, 0);
+  }
   return { mesh, collider: addCollider(x, z, w, d) };
+}
+
+// Jambs and lintel around an opening; alongZ is true when the wall it pierces runs along z.
+function doorFrame(x, z, alongZ, width) {
+  const frame = group(scene, x, 0, z);
+  frame.rotation.y = alongZ ? Math.PI / 2 : 0;
+  for (const side of [-1, 1]) box(frame, 0.2, Config.CEILING, 0.55, MAT.darkSteel, side * width / 2, Config.CEILING / 2, 0);
+  box(frame, width + 0.2, 0.45, 0.55, MAT.darkSteel, 0, Config.CEILING - 0.22, 0);
+  box(frame, width - 0.2, 0.08, 0.58, MAT.hazard, 0, Config.CEILING - 0.49, 0);
+  return frame;
+}
+
+function shelving(x, z, alongZ) {
+  const g = group(scene, x, 0, z);
+  g.rotation.y = alongZ ? Math.PI / 2 : 0;
+  for (const side of [-0.95, 0.95]) box(g, 0.06, 2.2, 0.5, MAT.darkSteel, side, 1.1, 0);
+  [0.4, 1.1, 1.8].forEach((y, level) => {
+    box(g, 1.96, 0.05, 0.5, MAT.steel, 0, y, 0);
+    for (let i = 0; i < 4; i++) {
+      const height = 0.22 + ((i * 7 + level * 5) % 4) * 0.07;
+      const material = [MAT.cloth, MAT.olive, MAT.leather, MAT.paper][(i + level) % 4];
+      box(g, 0.34, height, 0.36, material, -0.68 + i * 0.45, y + 0.025 + height / 2, 0);
+    }
+  });
+  addCollider(x, z, alongZ ? 0.5 : 2, alongZ ? 2 : 0.5);
+}
+
+// Ceiling beams across a room plus a pair of pipes along one side.
+function ceilingStructure(x1, x2, z1, z2) {
+  for (let z = z1 + 2; z < z2 - 1; z += 3) {
+    box(scene, x2 - x1, 0.2, 0.25, MAT.darkSteel, (x1 + x2) / 2, Config.CEILING - 0.1, z).castShadow = false;
+  }
+  [[0.45, MAT.steel, 0.09], [0.72, MAT.olive, 0.06]].forEach(([inset, material, radius]) => {
+    cylinder(scene, radius, z2 - z1, material, x1 + inset, Config.CEILING - 0.32, (z1 + z2) / 2, 12)
+      .rotation.x = Math.PI / 2;
+  });
+}
+
+function buildFittings() {
+  for (const [x, z, alongZ] of [[0, -5, false], [0, -11, false], [7, -18, true], [11, -18, true], [-7, -18, true],
+    [-11, -18, true], [16, -24, false], [-16, -24, false], [-16, -29, false]]) {
+    doorFrame(x, z, alongZ, 3.7);
+  }
+  ceilingStructure(-5, 5, -5, 5);
+  ceilingStructure(-7, 7, -25, -11);
+  ceilingStructure(11, 21, -24, -12);
+  ceilingStructure(-21, -11, -24, -12);
+  ceilingStructure(-22, -10, -39, -29);
+  shelving(4.5, 2.8, true);
+  shelving(-4.2, -24.5, false);
+  shelving(-6.5, -22.5, true);
+  shelving(20.5, -17.5, true);
+  shelving(-14, -12.5, false);
+  shelving(-19, -12.5, false);
+  for (let i = 0; i < 4; i++) {
+    const z = -1.2 - i * 0.62;
+    box(scene, 0.5, 2.0, 0.6, MAT.olive, -4.55, 1.0, z);
+    box(scene, 0.02, 0.3, 0.3, MAT.black, -4.29, 1.65, z);
+    box(scene, 0.04, 0.12, 0.04, MAT.steel, -4.28, 1.05, z + 0.18);
+    addCollider(-4.55, z, 0.5, 0.6);
+  }
 }
 
 function slab(x1, x2, z1, z2, floorMaterial, ceilingMaterial) {
@@ -681,8 +765,8 @@ function sign(text, x, y, z, rotationY) {
 }
 
 function ceilingLamp(x, z, color) {
-  box(scene, 0.5, 0.08, 1.8, MAT.darkSteel, x, Config.CEILING - 0.04, z);
-  box(scene, 0.36, 0.04, 1.6, glow(color, 1.2), x, Config.CEILING - 0.1, z).castShadow = false;
+  box(scene, 0.5, 0.08, 1.8, MAT.darkSteel, x, Config.CEILING - 0.26, z);
+  box(scene, 0.36, 0.04, 1.6, glow(color, 1.2), x, Config.CEILING - 0.32, z).castShadow = false;
 }
 
 // Each room gets one shadow-casting key light from the ceiling and one soft fill.
@@ -712,8 +796,9 @@ function buildShell() {
   slab(7, 11, -20, -16, MAT.plate, roof);
   slab(11, 21, -24, -12, MAT.plate, roof);
   slab(14, 18, -28, -24, MAT.plate, roof);
-  slab(10, 22, -40, -28, MAT.tiles, roof);
-  slab(15, 19, -44, -40, MAT.wood, roof);
+  box(scene, 12, 0.2, 12, MAT.tiles, 16, -0.1, -34).castShadow = false;
+  slab(14, 18, -44, -40, MAT.wood, roof);
+  slab(14, 18, -29.2, -28, MAT.plate, roof);
   slab(-11, -7, -20, -16, MAT.tiles, roof);
   slab(-21, -11, -24, -12, MAT.wood, roof);
   slab(-18, -14, -29, -24, MAT.tiles, roof);
@@ -739,10 +824,8 @@ function buildShell() {
   wall(11, -24, 14, -24, S); wall(18, -24, 21, -24, S);
   // Server to anomaly, anomaly chamber, sealed room
   wall(14, -28, 14, -24, S); wall(18, -28, 18, -24, S);
-  wall(10, -28, 14, -28, C); wall(18, -28, 22, -28, C);
-  wall(10, -40, 10, -28, C); wall(22, -40, 22, -28, C);
-  wall(10, -40, 15, -40, C); wall(19, -40, 22, -40, C);
-  wall(15, -44, 19, -44, C); wall(15, -44, 15, -40, C); wall(19, -44, 19, -40, C);
+  wall(14, -29.2, 14, -28, S); wall(18, -29.2, 18, -28, S);
+  wall(14, -44, 18, -44, C); wall(14, -44, 14, -40, C); wall(18, -44, 18, -40, C);
   // Ops to archive, archive
   wall(-11, -20, -7, -20, C); wall(-11, -16, -7, -16, C);
   wall(-11, -16, -11, -12, C); wall(-11, -24, -11, -20, C);
@@ -887,14 +970,61 @@ function buildServerRoom() {
   scene.add(ledSpill);
 }
 
+const SPHERE = { x: 16, y: 2, z: -34, radius: 6, doorHalfWidth: 2, doorHeight: 3.5 };
+
+// A sphere seen from inside, with the triangles covering the two doorways removed.
+function buildSphereShell() {
+  const full = new THREE.SphereGeometry(SPHERE.radius, 96, 64, 0, Math.PI * 2, 0,
+    Math.acos(-SPHERE.y / SPHERE.radius)).toNonIndexed();
+  const source = full.attributes.position, uvSource = full.attributes.uv;
+  const shellPart = { positions: [], uvs: [] }, plugPart = { positions: [], uvs: [] };
+  for (let i = 0; i < source.count; i += 3) {
+    const x = (source.getX(i) + source.getX(i + 1) + source.getX(i + 2)) / 3;
+    const y = (source.getY(i) + source.getY(i + 1) + source.getY(i + 2)) / 3 + SPHERE.y;
+    const z = source.getZ(i) + source.getZ(i + 1) + source.getZ(i + 2);
+    const inDoorway = Math.abs(x) < SPHERE.doorHalfWidth && y < SPHERE.doorHeight;
+    if (inDoorway && z > 0) continue;
+    // The north doorway is kept as a separate plug until the clock stops.
+    const { positions, uvs } = inDoorway ? plugPart : shellPart;
+    for (let v = i; v < i + 3; v++) {
+      positions.push(source.getX(v), source.getY(v), source.getZ(v));
+      uvs.push(uvSource.getX(v) * 18, uvSource.getY(v) * 6);
+    }
+  }
+  full.dispose();
+  const material = MAT.concrete.clone();
+  material.side = THREE.BackSide;
+  const [shell, plug] = [shellPart, plugPart].map(part => {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(part.positions, 3));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(part.uvs, 2));
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(SPHERE.x, SPHERE.y, SPHERE.z);
+    scene.add(mesh);
+    world.blockers.push(mesh);
+    return mesh;
+  });
+
+  const floorRadius = Math.sqrt(SPHERE.radius ** 2 - SPHERE.y ** 2);
+  for (let a = 0; a < Math.PI * 2; a += 0.04) {
+    const dx = Math.sin(a) * (floorRadius + 0.2), dz = Math.cos(a) * (floorRadius + 0.2);
+    if (Math.abs(dx) > SPHERE.doorHalfWidth + 0.1) addCollider(SPHERE.x + dx, SPHERE.z + dz, 0.4, 0.4);
+  }
+  doorFrame(16, -28.9, false, 3.6);
+  return { mesh: plug, collider: addCollider(16, -39.1, 4, 0.3) };
+}
+
 function buildAnomalyChamber() {
+  const plug = buildSphereShell();
   // A doorway that opens onto brickwork
-  box(scene, 0.12, 2.4, 1.3, MAT.brick, 21.76, 1.2, -32);
-  for (const z of [-32.75, -31.25]) box(scene, 0.2, 2.5, 0.14, MAT.darkSteel, 21.72, 1.25, z);
-  box(scene, 0.2, 0.14, 1.64, MAT.darkSteel, 21.72, 2.52, -32);
-  const openLeaf = box(scene, 1.2, 2.4, 0.08, MAT.wood, 21.2, 1.2, -32.9);
+  box(scene, 0.12, 2.4, 1.3, MAT.brick, 21.26, 1.2, -32);
+  addCollider(21.35, -32, 0.4, 1.6);
+  for (const z of [-32.75, -31.25]) box(scene, 0.2, 2.5, 0.14, MAT.darkSteel, 21.22, 1.25, z);
+  box(scene, 0.2, 0.14, 1.64, MAT.darkSteel, 21.22, 2.52, -32);
+  const openLeaf = box(scene, 1.2, 2.4, 0.08, MAT.wood, 20.7, 1.2, -32.9);
   openLeaf.rotation.y = 0.25;
-  addCollider(21.2, -32.9, 1.2, 0.4);
+  addCollider(20.7, -32.9, 1.2, 0.4);
 
   const faceTexture = canvasTexture(256, 256, (ctx) => {
     fill(ctx, '#e8e2cc', 0, 0, 256, 256);
@@ -906,7 +1036,8 @@ function buildAnomalyChamber() {
       ctx.fillText(n, 128 + Math.sin(a) * 100, 136 - Math.cos(a) * 100);
     }
   });
-  const clock = group(scene, 12.5, 2.2, -39.78);
+  const clock = group(scene, 12.6, 2.2, -38.6);
+  clock.rotation.y = Math.atan2(SPHERE.x - 12.6, SPHERE.z + 38.6);
   cylinder(clock, 0.72, 0.08, MAT.brass, 0, 0, 0, 48).rotation.x = Math.PI / 2;
   const face = new THREE.Mesh(new THREE.CircleGeometry(0.66, 48), decal(faceTexture, { emissive: 0x333322 }));
   face.position.z = 0.045;
@@ -919,28 +1050,36 @@ function buildAnomalyChamber() {
   world.clock = { position: clock.position.clone(), hour: hand(0.05, 0.34, 0.06), minute: hand(0.03, 0.52, 0.07) };
   makeInteractable(face, { type: 'clock' });
 
-  chair(scene, 13, Config.CEILING, -32).rotation.x = Math.PI;
+  const perch = new THREE.Vector3(11.4, 5.3, -32);
+  const inward = new THREE.Vector3(SPHERE.x, SPHERE.y, SPHERE.z).sub(perch).normalize();
+  const stuckChair = chair(scene, 0, 0, 0);
+  stuckChair.position.copy(perch);
+  stuckChair.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), inward);
+  stuckChair.scale.setScalar(1.4);
   table(11.2, -35, 0.8, 0.8);
   cylinder(scene, 0.3, 0.9, MAT.stone, 19, 0.45, -36, 32);
   addCollider(19, -36, 0.6, 0.6);
 
   // Sealed door: it looks like part of the wall until the clock stops.
-  const sealed = wall(15, -40, 19, -40, MAT.concrete);
-  const door = group(scene, 17, 0, -39.77);
+  const sealed = wall(14, -40.15, 18, -40.15, MAT.concrete);
+  const door = group(scene, 16, 0, -39.77);
   box(door, 2.2, 2.7, 0.08, MAT.darkSteel, 0, 1.35, 0);
   box(door, 0.04, 2.6, 0.02, MAT.black, 0, 1.35, 0.05);
   for (const x of [-0.7, 0, 0.7]) box(door, 0.22, 0.12, 0.04, glow(0x9a6cff, 1.4), x, 2.95, 0.02);
+  const frame = doorFrame(16, -39.1, false, 3.6);
+  frame.position.set(0, 0, 0.67);
+  door.add(frame);
   door.visible = false;
-  world.finalDoor = { group: door, sealed };
+  world.finalDoor = { group: door, sealed, plug };
 
-  chair(scene, 17, 0, -43.4);
-  table(17, -42.4, 0.9, 0.6);
-  const book = group(scene, 17, 0.83, -42.4);
+  chair(scene, 16, 0, -43.4);
+  table(16, -42.4, 0.9, 0.6);
+  const book = group(scene, 16, 0.83, -42.4);
   box(book, 0.42, 0.05, 0.3, MAT.leather, 0, 0, 0);
   box(book, 0.38, 0.02, 0.27, MAT.paper, 0, 0.035, 0);
   makeInteractable(book, { type: 'finallog' });
   const single = new THREE.PointLight(0xfff0d0, 1.2, 6, 1.5);
-  single.position.set(17, 2.6, -42);
+  single.position.set(16, 2.6, -42);
   scene.add(single);
 
   roomLight(16, -34, 0xb49ad8, 1.1, 15);
@@ -1164,6 +1303,7 @@ function buildScene() {
   buildAnomalyChamber();
   buildArchive();
   buildObservationDeck();
+  buildFittings();
   buildItems();
   refreshShadows();
 }
@@ -1558,6 +1698,21 @@ function openFinalDoor() {
   refreshShadows();
 }
 
+// The needle ignores north: it points at Room 7, and spins in the hollow corner.
+function updateCompass(spinning) {
+  const carried = GameState.inventory.includes('compass');
+  $('compass').classList.toggle('hidden', !carried);
+  if (!carried) return;
+  const { pos, rot } = GameState.player;
+  const bearing = spinning ? GameState.time.elapsed * 14 : rot.yaw - Math.atan2(pos.x - SPHERE.x, pos.z - SPHERE.z);
+  $('needle').setAttribute('transform', `rotate(${THREE.MathUtils.radToDeg(bearing)})`);
+}
+
+function inHollowCorner() {
+  const { pos } = GameState.player;
+  return GameState.world.room === 'ops' && pos.x > 4.5 && pos.z > -14.5 && pos.z < -11.5;
+}
+
 function updatePrompt() {
   const target = findTarget();
   $('chDot').setAttribute('fill', target ? '#d4a820' : '#ffffff');
@@ -1681,6 +1836,13 @@ function updateSecrets(dt) {
     state.clockWatched += dt;
     if (state.clockWatched >= Config.CLOCK_WATCH_SECONDS) {
       state.clockStopped = true;
+      const { plug } = world.finalDoor;
+      scene.remove(plug.mesh);
+      world.blockers.splice(world.blockers.indexOf(plug.mesh), 1);
+      removeCollider(plug.collider);
+      slab(14, 18, -40, -39.2, MAT.wood, MAT.ceiling);
+      wall(14, -40, 14, -39.2, MAT.concrete);
+      wall(18, -40, 18, -39.2, MAT.concrete);
       world.finalDoor.group.visible = true;
       makeInteractable(world.finalDoor.group, { type: 'door' });
       discover('clock_stopped');
@@ -1689,8 +1851,7 @@ function updateSecrets(dt) {
     }
   }
 
-  const inCorner = state.room === 'ops' && player.pos.x > 4.5 && player.pos.z > -14.5 && player.pos.z < -11.5;
-  if (has('compass') && inCorner && !state.falseWallOpen) {
+  if (has('compass') && inHollowCorner() && !state.falseWallOpen) {
     if (has('keycard2')) {
       state.falseWallOpen = true;
       scene.remove(world.falseWall.mesh);
@@ -1743,6 +1904,7 @@ function update(dt) {
   if (state.room === 'anomaly') fog = state.clockStopped ? Config.FOG_DENSITY_CLEARED : Config.FOG_DENSITY_ANOMALY;
   scene.fog.density += (fog - scene.fog.density) * Math.min(1, dt * 1.5);
   updateSecrets(dt);
+  updateCompass(inHollowCorner());
   updatePrompt();
 }
 
