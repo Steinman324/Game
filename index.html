@@ -5,22 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>OPERATION VEIL</title>
 <!--
-  ============================================================================
-  OPERATION VEIL — single-file first-person 3D mystery game
-  ============================================================================
-  ARCHITECTURE
-  - Rendering: Three.js r128 WebGL renderer (PCFSoftShadowMap)
-  - Game loop: requestAnimationFrame with delta time, capped at Config.DELTA_CAP (100ms)
-  - Libraries: Three.js r128 from cdnjs.cloudflare.com only
-  - State machine: BOOT -> MENU -> BRIEFING -> PLAYING -> PAUSED -> INVENTORY
-                   -> CODEX -> WIN -> RESTART
-  - All mutable state lives in GameState; tuning constants in Config.
-  - Input lives in InputState; listeners registered once at init.
-  Known limitations:
-  - No mobile support, no save system, single player.
-  - No dynamic shadow casting on instanced meshes.
-  - PointerLock requires HTTPS/localhost in some browsers; we never auto-capture.
-  ============================================================================
+  OPERATION VEIL: single-file first-person mystery game.
+  Rendering: Three.js r128 (cdnjs). Textures and models are generated in code; audio is Web Audio synthesis.
+  Loop: requestAnimationFrame with delta capped at Config.DELTA_CAP.
+  States: BOOT, MENU, BRIEFING, PLAYING, PAUSED, INVENTORY, CODEX, READING, WIN, RESTART.
+  Collision: axis-aligned boxes created together with the wall and furniture meshes.
+  Known limitations: no touch controls, no save system, single player, the flashlight casts no shadows,
+  and some browsers or embedded frames refuse pointer lock (drag to look instead).
 -->
 <style>
   * { margin:0; padding:0; box-sizing:border-box; }
@@ -195,6 +186,7 @@
     SHIFT — Crouch &nbsp;&nbsp; E — Interact<br>
     TAB — Inventory &nbsp;&nbsp; C — Codex<br>
     F — Flashlight &nbsp;&nbsp; G — Drop held item<br>
+    R — Read logbook &nbsp;&nbsp; DRAG — Look (if mouse is not captured)<br>
     ESC — Pause / Release pointer
   </div>
 </div>
@@ -255,181 +247,119 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
-"use strict";
-(function(){
+'use strict';
+(function () {
 
 // ===========================================================================
-// CONFIG & STATE
+// CONFIG AND STATE
 // ===========================================================================
 const Config = {
   PLAYER_SPEED: 4.0, CROUCH_SPEED: 1.8, PLAYER_HEIGHT: 1.7, CROUCH_HEIGHT: 1.0,
-  INTERACT_RANGE: 2.5, DELTA_CAP: 0.1, HEAD_BOB_FREQ: 2.0, HEAD_BOB_AMP: 0.04,
-  FOG_DENSITY_NORMAL: 0.04, FOG_DENSITY_ANOMALY: 0.12, GRAVITY: -12.0,
+  PLAYER_RADIUS: 0.3, INTERACT_RANGE: 2.5, DELTA_CAP: 0.1,
+  HEAD_BOB_FREQ: 2.0, HEAD_BOB_AMP: 0.04, LOOK_SENSITIVITY: 0.0022,
+  FOG_DENSITY_NORMAL: 0.035, FOG_DENSITY_ANOMALY: 0.1, FOG_DENSITY_CLEARED: 0.012,
+  CLOCK_WATCH_SECONDS: 30, MIRROR_HOLD_SECONDS: 5, PHOTO_DEVELOP_SECONDS: 5,
+  CEILING: 3.5, WALL_THICKNESS: 0.4,
 };
 
+const InputState = { keys: {}, lookX: 0, lookY: 0, locked: false, dragging: false };
+
 let GameState = null;
-function freshState(){
+function freshState(audio) {
   return {
     phase: 'BOOT',
-    player: { pos: new THREE.Vector3(0, 1.7, 3), rot: {yaw: Math.PI, pitch: 0},
-      velocity: new THREE.Vector3(), crouching:false, flashlightOn:false, onGround:true,
-      heldId:null },
+    player: { pos: new THREE.Vector3(0, Config.PLAYER_HEIGHT, 3), rot: { yaw: 0, pitch: 0 },
+      crouching: false, flashlightOn: false, heldId: null },
     inventory: [], discovered: new Set(), codex: [],
-    world: { doors:{}, terminals:{}, anomalyClockWatched:0, anomalyDoorOpen:false,
-      mirrorTimer:0, logbookPage:0, photoRevealed:0, allKeycardsFound:false,
-      currentRoom:'entry', compassWarned:false, kovacsTone:false, secretPassageOpen:false,
-      headBob:0, footTimer:0 },
-    time: { elapsed:0, delta:0 },
-    audio: { ctx:null, masterGain:null, drones:{}, activeDrone:null, morseNext:8 }
+    world: { room: 'entry', clockWatched: 0, clockStopped: false, clockAngle: 0,
+      falseWallOpen: false, finalDoorOpen: false, mirrorTimer: 0, photoRevealed: 0,
+      logbookPage: 0, finalLogRead: false, headBob: 0, footTimer: 0 },
+    time: { elapsed: 0, delta: 0 },
+    audio: audio || { ctx: null, masterGain: null, drones: {}, activeDrone: null, morseIn: 8 },
   };
 }
 
-// Input
-const InputState = { keys:{}, mouseDX:0, mouseDY:0, locked:false, pressed:{} };
-
-// Three.js globals (allowed)
-let scene, camera, renderer, raycaster;
-let flashlight, flashTarget;
+// Renderer objects live for the whole page; `world` is rebuilt on restart.
+let renderer, camera, raycaster, flashlight;
+let scene, world;
 let lastTime = 0;
 
-// Object registries
-let itemMeshes = {};      // id -> {mesh, def, baseY}
-let interactables = [];   // {type, mesh, id, ...}
-let animObjects = { floatShapes:[], serverLEDs:[], flickerLights:[], clockHand:null,
-  coin:null, uvText:null, secretDoor:null, mirrorSymbol:null, photoMesh:null,
-  projectorCanvas:null, projectorTex:null };
-
-// ===========================================================================
-// WALKABLE & COLLISION
-// ===========================================================================
-let WALKABLE = [];
-function resetWalkable(){
-  WALKABLE = [
-    {name:'entry', minX:-4.8, maxX:4.8, minZ:-4.8, maxZ:4.8},
-    {name:'corr_eo', minX:-2, maxX:2, minZ:-11.4, maxZ:-4.0},
-    {name:'ops', minX:-6.8, maxX:6.8, minZ:-25, maxZ:-10.6},
-    {name:'corr_os', minX:6.6, maxX:11.4, minZ:-20, maxZ:-16},
-    {name:'server', minX:11, maxX:21, minZ:-24, maxZ:-12},
-    {name:'corr_sa', minX:14, maxX:18, minZ:-28.4, maxZ:-23.6},
-    {name:'anomaly', minX:10, maxX:22, minZ:-40, maxZ:-28},
-    {name:'corr_oa', minX:-11.4, maxX:-6.6, minZ:-20, maxZ:-16},
-    {name:'archive', minX:-21, maxX:-11, minZ:-24, maxZ:-12},
-    {name:'corr_ao', minX:-18, maxX:-14, minZ:-29.4, maxZ:-23.6},
-    {name:'obs', minX:-22, maxX:-10, minZ:-39, maxZ:-28.6},
-  ];
-}
-const furnitureColliders = []; // {minX,maxX,minZ,maxZ}
-
-function isWalkable(x,z,r=0.3){
-  // A point is in a zone if it lies within the zone shrunk by r on the
-  // OUTER boundary only. To avoid seam gaps between adjacent zones, we treat
-  // the union: shrink each zone but allow the point if it is inside ANY zone's
-  // shrunk box OR within r of a shared border with another zone. Simplest
-  // robust approach: a point is walkable if it is inside the union of all
-  // zones expanded by 0 and not within r of any OUTER (non-shared) wall.
-  // Implementation: inside any zone shrunk by r, OR inside any zone fully and
-  // also inside a neighbouring zone fully (seam), keeps corridors passable.
-  let inZone=false;
-  for(const w of WALKABLE){
-    if(x>=w.minX+r && x<=w.maxX-r && z>=w.minZ+r && z<=w.maxZ-r){ inZone=true; break; }
-  }
-  if(!inZone){
-    // seam check: inside two raw zones at once means we are at a shared border
-    let count=0;
-    for(const w of WALKABLE){
-      if(x>=w.minX && x<=w.maxX && z>=w.minZ && z<=w.maxZ) count++;
-      if(count>=2){ inZone=true; break; }
-    }
-  }
-  if(!inZone) return false;
-  for(const f of furnitureColliders){
-    if(x>=f.minX-r && x<=f.maxX+r && z>=f.minZ-r && z<=f.maxZ+r) return false;
-  }
-  return true;
+function emptyWorld() {
+  return {
+    colliders: [], blockers: [], interactables: [], items: {}, voidShapes: [],
+    flickerLights: [], leds: null, ledTimers: [], clock: null, uvText: null,
+    falseWall: null, finalDoor: null, mirrorSymbol: null, photo: null,
+  };
 }
 
-function currentRoomAt(x,z){
-  for(const w of WALKABLE){
-    if(x>=w.minX && x<=w.maxX && z>=w.minZ && z<=w.maxZ){
-      if(w.name.startsWith('corr')) continue;
-      return w.name;
-    }
-  }
-  // fallback to corridors
-  for(const w of WALKABLE){
-    if(x>=w.minX && x<=w.maxX && z>=w.minZ && z<=w.maxZ) return GameState.world.currentRoom;
-  }
-  return GameState.world.currentRoom;
-}
+const $ = id => document.getElementById(id);
+const show = id => $(id).classList.remove('hidden');
+const hide = id => $(id).classList.add('hidden');
 
 // ===========================================================================
-// ITEM & CODEX DEFINITIONS
+// DATA
 // ===========================================================================
-const ITEM_DEFS = [
-  {id:'radio', name:'Radio (Broken)', icon:'📻', pos:[3,0.9,-1],
-   desc:'Standard-issue field radio. The receiver hums with static. Occasionally, fragments of something coded.',
-   color:0x4a4a3a, emissive:0x2a2a1a, room:'entry'},
-  {id:'dogtags', name:'Dog Tags', icon:'🏷', pos:[-3,1.1,-22],
-   desc:'Steel chain. SGT. R. KOVACS. Blood type O+. The name matches the photo in the archive.',
-   color:0x888878, emissive:0x444438, room:'ops'},
-  {id:'keycard1', name:'Level 1 Keycard', icon:'⬛', pos:[4,1.1,-16],
-   desc:'Green stripe. ACCESS: RESTRICTED LEVEL 1. Someone left it on a desk.',
-   color:0x40c040, emissive:0x206020, room:'ops'},
-  {id:'keycard2', name:'Level 2 Keycard', icon:'⬛', pos:[14,1.0,-22],
-   desc:'Yellow stripe. ACCESS: RESTRICTED LEVEL 2. One corner slightly melted.',
-   color:0xd0c020, emissive:0x686010, room:'server'},
-  {id:'keycard3', name:'Level 3 Keycard', icon:'⬛', pos:[18,1.0,-36],
-   desc:'Red stripe. ACCESS: CLASSIFIED LEVEL 3. Cold to the touch.',
-   color:0xd02020, emissive:0x681010, room:'anomaly'},
-  {id:'logbook', name:'Logbook', icon:'📒', pos:[0,1.0,-18],
-   desc:'A field logbook. Mundane entries for months. The final three entries are not mundane.',
-   color:0x4a3830, emissive:0x201810, room:'ops', readable:true},
-  {id:'compass', name:'Compass', icon:'🧭', pos:[2,1.1,-24],
-   desc:'Magnetic compass. The needle always points the same direction regardless of orientation: toward Room 7.',
-   color:0x705040, emissive:0x382820, room:'server'},
-  {id:'mirror', name:'Signal Mirror', icon:'🔲', pos:[-16,1.1,-18],
-   desc:'Military-issue signal mirror. Engraved handle: DO NOT USE IN ROOM 7.',
-   color:0xc0c0b0, emissive:0x606058, room:'archive'},
-  {id:'coin', name:'Strange Coin', icon:'◎', pos:[16,1.6,-36],
-   desc:'Metallic. Circular. No markings. It weighs nothing. You have checked three times.',
-   color:0xd0c080, emissive:0x907040, room:'anomaly', hovering:true},
-  {id:'patch', name:'Uniform Patch', icon:'⬡', pos:[-14,1.1,-22],
-   desc:'Partial unit insignia. The emblem is cut in half. The other half is somewhere in Room 7.',
-   color:0x5a5040, emissive:0x2a2818, room:'archive'},
-  {id:'ration', name:'Ration Tin (Expired 1987)', icon:'🥫', pos:[13,1.0,-16],
-   desc:'Field ration, BB: OCT 1987. Something rattles inside. Contains a note in an unknown script.',
-   color:0x606850, emissive:0x303428, room:'server', openable:true},
-  {id:'powercell', name:'Power Cell', icon:'⚡', pos:[18,1.0,-20],
-   desc:'High-capacity power cell. Still holds partial charge. Compatible with older terminals.',
-   color:0x304060, emissive:0x182030, room:'server'},
-  {id:'photo', name:'Blank Photograph', icon:'🖼', pos:[-15,1.4,-20],
-   desc:'No image. The emulsion feels warm. As if something is trying to form.',
-   color:0xd0c8a0, emissive:0x686440, room:'archive'},
-  {id:'disk', name:'Encrypted Disk', icon:'💿', pos:[16,1.1,-15],
-   desc:'5.25" floppy disk. Label: PERSONNEL — CIPHER REQUIRED. Surface is scratched.',
-   color:0x303038, emissive:0x18181c, room:'server'},
-  {id:'anomaly_patch', name:'Patch (Other Half)', icon:'⬡', pos:[11,1.0,-35],
-   desc:'The missing half of the insignia. The two pieces fit. The image they form is wrong.',
-   color:0x5a5040, emissive:0x2a2818, room:'anomaly'},
+const ROOMS = [
+  { id: 'entry',   name: 'ENTRY CHECKPOINT',          x: [-5, 5],    z: [-5, 5] },
+  { id: 'ops',     name: 'OPERATIONS ROOM',           x: [-7, 7],    z: [-25, -11] },
+  { id: 'server',  name: 'SERVER ROOM',               x: [11, 21],   z: [-24, -12] },
+  { id: 'anomaly', name: 'ANOMALY CHAMBER — ROOM 7',  x: [10, 22],   z: [-44, -28] },
+  { id: 'archive', name: 'ARCHIVE',                   x: [-21, -11], z: [-24, -12] },
+  { id: 'obs',     name: 'OBSERVATION DECK',          x: [-22, -10], z: [-39, -29] },
 ];
 
-const CODEX_DEFS = [
-  {id:'map_secret', title:'Coordinates Behind the Map', icon:'📍',
-   text:'Behind the wall map in the Operations Room, written in UV-reactive ink: 71°23\'N 156°47\'W. No facility exists at these coordinates. None that is acknowledged.'},
-  {id:'terminal_unknown', title:'Status: Unknown / Location: Here', icon:'💻',
-   text:'The personnel file retrieved from the server terminal lists one operative as STATUS: UNKNOWN / LOCATION: HERE. The file was last modified: today. The date on the file is today.'},
-  {id:'clock_stopped', title:'The Clock That Stopped', icon:'🕐',
-   text:'For thirty seconds you watched the backwards clock. Then it stopped. The fog cleared. The room revealed something it had been hiding.'},
-  {id:'kovacs_connection', title:'SGT. Kovacs', icon:'🏷',
-   text:'The dog tags belong to Sergeant Roland Kovacs, whose photograph is in the Archive. Kovacs was reported as MISSING IN ACTION in 1981. The facility was decommissioned in 1983. Someone has been maintaining it.'},
-  {id:'broken_compass', title:'The Corner', icon:'🧭',
-   text:'In the northeast corner of the Operations Room, the compass spins wildly. A false wall leads to a passage. The passage did not appear on any blueprint you were given.'},
-  {id:'mirror_symbol', title:'The Symbol', icon:'🪞',
-   text:'The signal mirror, held toward the observation window, reflects a pattern onto the far wall: a circle with a line through it. The symbol appears in the logbook. It has no translation.'},
-  {id:'unit_insignia', title:'The Unit That Never Existed', icon:'⬡',
-   text:'The two halves of the uniform patch, combined, reveal the full insignia. The unit designation: OPERATION VEIL, 1962-????. No decommission date. No record in any database you have access to.'},
-  {id:'final_room', title:'The Final Door', icon:'🚪',
-   text:'With all three keycards, a door opened in the Anomaly Chamber. Inside: one chair, one light, and a logbook entry dated tomorrow. The entry describes, in detail, exactly what you have been doing today.'},
+const ITEMS = [
+  { id: 'radio', name: 'Radio (Broken)', icon: '📻', pos: [3, 0.9, -1],
+    desc: 'Standard-issue field radio. The receiver hums with static. Occasionally, fragments of something coded.' },
+  { id: 'dogtags', name: 'Dog Tags', icon: '🏷', pos: [-3.6, 0.82, -21.8],
+    desc: 'Steel chain. SGT. R. KOVACS. Blood type O+. The name matches the photo in the archive.' },
+  { id: 'keycard1', name: 'Level 1 Keycard', icon: '🟩', pos: [4.3, 0.82, -15.8], stripe: '#2f9e44', level: 1,
+    desc: 'Green stripe. ACCESS: RESTRICTED LEVEL 1. Someone left it on a desk.' },
+  { id: 'keycard2', name: 'Level 2 Keycard', icon: '🟨', pos: [14, 0.82, -22], stripe: '#e0a800', level: 2,
+    desc: 'Yellow stripe. ACCESS: RESTRICTED LEVEL 2. One corner slightly melted.' },
+  { id: 'keycard3', name: 'Level 3 Keycard', icon: '🟥', pos: [19, 0.92, -36], stripe: '#c92a2a', level: 3,
+    desc: 'Red stripe. ACCESS: CLASSIFIED LEVEL 3. Cold to the touch.' },
+  { id: 'logbook', name: 'Logbook', icon: '📒', pos: [0, 0.83, -18],
+    desc: 'A field logbook. Mundane entries for months. The final entries are not mundane. Press R to read.' },
+  { id: 'compass', name: 'Compass', icon: '🧭', pos: [15.6, 0.82, -22.6],
+    desc: 'Magnetic compass. The needle always points the same direction regardless of orientation: toward Room 7.' },
+  { id: 'mirror', name: 'Signal Mirror', icon: '🪞', pos: [-16, 0.82, -17],
+    desc: 'Military-issue signal mirror. Engraved handle: DO NOT USE IN ROOM 7.' },
+  { id: 'coin', name: 'Strange Coin', icon: '🪙', pos: [16, 1.5, -35], hovering: true,
+    desc: 'Metallic. Circular. No markings. It weighs nothing. Not from here.' },
+  { id: 'patch', name: 'Uniform Patch', icon: '🛡', pos: [-14.3, 0.82, -20.8],
+    desc: 'Partial unit insignia. The emblem is cut in half. The other half is somewhere in Room 7.' },
+  { id: 'ration', name: 'Ration Tin (Expired 1987)', icon: '🥫', pos: [13, 0.9, -16],
+    desc: 'Field ration, BB: OCT 1987. You pry it open: a folded note in an unknown script.' },
+  { id: 'powercell', name: 'Power Cell', icon: '🔋', pos: [18, 0.93, -20],
+    desc: 'High-capacity power cell. Still holds partial charge. Compatible with older terminals.' },
+  { id: 'photo', name: 'Blank Photograph', icon: '🖼', pos: [-15.6, 0.82, -21],
+    desc: 'No image. The emulsion feels warm. As if something is trying to form.' },
+  { id: 'disk', name: 'Encrypted Disk', icon: '💾', pos: [16, 0.82, -15],
+    desc: '5.25" floppy disk. Label: PERSONNEL — CIPHER REQUIRED. Surface is scratched.' },
+  { id: 'anomaly_patch', name: 'Patch (Other Half)', icon: '🛡', pos: [11.2, 0.82, -35],
+    desc: 'The missing half of the insignia. The two pieces fit. The image they form is wrong.' },
+];
+const itemById = id => ITEMS.find(item => item.id === id);
+const LINKS = { dogtags: 'photo', photo: 'dogtags', patch: 'anomaly_patch', anomaly_patch: 'patch' };
+
+const CODEX = [
+  { id: 'map_secret', title: 'Coordinates Behind the Map', icon: '📍',
+    text: 'On the wall beside the map, in UV-reactive ink: 71°23\'N 156°47\'W. No facility exists at these coordinates. None that is acknowledged.' },
+  { id: 'terminal_unknown', title: 'Status: Unknown / Location: Here', icon: '💻',
+    text: 'The personnel file on the server terminal lists one operative as STATUS: UNKNOWN / LOCATION: HERE. The file was last modified today.' },
+  { id: 'clock_stopped', title: 'The Clock That Stopped', icon: '🕐',
+    text: 'For thirty seconds you watched the backwards clock. Then it stopped. The fog cleared. A door was there that had not been there before.' },
+  { id: 'kovacs_connection', title: 'SGT. Kovacs', icon: '🏷',
+    text: 'The dog tags belong to Sergeant Roland Kovacs, whose photograph is in the Archive. Kovacs was reported MISSING IN 1981. The facility was decommissioned in 1983. Someone has been maintaining it.' },
+  { id: 'broken_compass', title: 'The Corner', icon: '🧭',
+    text: 'In one corner of the Operations Room the compass spins wildly. A false wall leads to a space that did not appear on any blueprint you were given.' },
+  { id: 'mirror_symbol', title: 'The Symbol', icon: '🪞',
+    text: 'The signal mirror, held toward the observation window, throws a pattern onto the far wall: a circle with a line through it. It has no translation.' },
+  { id: 'unit_insignia', title: 'The Unit That Never Existed', icon: '🛡',
+    text: 'The two halves of the patch reveal the full insignia. Unit designation: OPERATION VEIL, 1962-????. No decommission date. No record in any database you have access to.' },
+  { id: 'final_room', title: 'The Final Door', icon: '🚪',
+    text: 'With all three keycards, the door opened. Inside: one chair, one light, and a logbook entry dated tomorrow. It describes what you have been doing today.' },
 ];
 
 const LOGBOOK_PAGES = [
@@ -437,1019 +367,1587 @@ const LOGBOOK_PAGES = [
   'Day 42. Routine. The clock in Room 7 is running slow. Maintenance notified. No reply.',
   'Day 47. The clock in Room 7 is running BACKWARDS. We measured. We measured again.',
   'Day 48. Kovacs went into Room 7 to fix the clock. He has not come back. The door reports OPEN and CLOSED at the same time.',
-  'Day 49. There is a symbol on the wall now. A circle with a line through it. None of us drew it. The new operator arrived today. We did not request a new operator. He is reading this logbook.'
+  'Day 49. There is a symbol now. A circle with a line through it. None of us drew it. A new operator arrived today. We did not request one. The operator is reading this logbook.',
 ];
 
-const FINAL_LOGBOOK =
-  'ENTRY — TOMORROW.\n\nThe operator arrived at 0300. Catalogued the radio, the dog tags, the keycards. ' +
-  'Found the coordinates behind the map. Read the personnel file: STATUS UNKNOWN, LOCATION HERE. ' +
-  'Watched the clock until it stopped. Joined the halves of the patch. ' +
-  'Then the operator opened this door, sat in this chair, and began to write this entry.';
+const FINAL_ENTRY =
+  'ENTRY — TOMORROW. The operator arrived at 0300. Gathered three keycards. Watched the clock until it stopped. ' +
+  'Then the operator opened this door, saw this chair, and began to read this entry.';
 
 // ===========================================================================
-// SCENE / WORLD CONSTRUCTION
+// PROCEDURAL TEXTURES AND MATERIALS
 // ===========================================================================
-const CEIL = 3.5;
-
-function mat(color, rough, metal, opts){
-  opts = opts || {};
-  return new THREE.MeshStandardMaterial(Object.assign({
-    color:color, roughness:rough, metalness:metal
-  }, opts));
-}
-function box(w,h,d,m){ return new THREE.Mesh(new THREE.BoxGeometry(w,h,d), m); }
-
-function addBox(w,h,d,m,x,y,z,castShadow){
-  const b = box(w,h,d,m); b.position.set(x,y,z);
-  if(castShadow!==false){ b.castShadow=true; } b.receiveShadow=true;
-  scene.add(b); return b;
+function canvasTexture(width, height, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  draw(canvas.getContext('2d'), width, height);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.encoding = THREE.sRGBEncoding;
+  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return texture;
 }
 
-// Build a floor and ceiling for a rectangular footprint
-function buildSlab(cx,cz,w,d,floorMat,ceilMat){
-  const f = box(w,0.2,d,floorMat); f.position.set(cx,-0.1,cz); f.receiveShadow=true; scene.add(f);
-  const c = box(w,0.2,d,ceilMat); c.position.set(cx,CEIL,cz); c.receiveShadow=true; scene.add(c);
-}
-
-// Build a single wall segment (axis aligned)
-function buildWall(cx,cz,w,d,m){
-  const wall = box(w,CEIL,d,m); wall.position.set(cx,CEIL/2,cz);
-  wall.castShadow=true; wall.receiveShadow=true; scene.add(wall);
-  return wall;
-}
-
-const concrete = ()=>mat(0x505050,0.9,0.0);
-const metalPanel = ()=>mat(0x404848,0.3,0.7);
-const floorTile = ()=>mat(0x3a3530,0.7,0.1);
-const woodDesk = ()=>mat(0x3a2818,0.8,0.0);
-
-function buildWorld(){
-  // ---------------- ENTRY ----------------
-  buildSlab(0,0,10,10, mat(0x453a2a,0.7,0.1), mat(0x2a2620,0.9,0));
-  // walls with gap at south (z=-5 corridor x[-2,2])
-  buildWall(0,5,10,0.4, concrete());            // north-ish (z=5)
-  buildWall(-5,0,0.4,10, concrete());           // west
-  buildWall(5,0,0.4,10, concrete());            // east
-  buildWall(-3.5,-5,3,0.4, concrete());         // south left of gap
-  buildWall(3.5,-5,3,0.4, concrete());          // south right of gap
-  // turnstiles
-  addBox(0.3,1.4,1.2, metalPanel(), -1.2,0.7,0);
-  addBox(0.3,1.4,1.2, metalPanel(), 1.2,0.7,0);
-  furnitureColliders.push({minX:-1.5,maxX:-0.9,minZ:-0.7,maxZ:0.7});
-  furnitureColliders.push({minX:0.9,maxX:1.5,minZ:-0.7,maxZ:0.7});
-  // guard booth
-  addBox(2,2.2,1.6, mat(0x37322a,0.8,0.1), -3.5,1.1,3.2);
-  furnitureColliders.push({minX:-4.6,maxX:-2.4,minZ:2.4,maxZ:4});
-  // ceiling fluorescents
-  const fluo = mat(0x222,0.5,0,{emissive:0xfff0d0,emissiveIntensity:0.8});
-  addBox(0.3,0.08,3, fluo, -1.5,3.35,0,false);
-  addBox(0.3,0.08,3, fluo, 1.5,3.35,0,false);
-  const entryLight = new THREE.PointLight(0xffaa55,1.0,16,2);
-  entryLight.position.set(0,3,0); entryLight.castShadow=true; scene.add(entryLight);
-  animObjects.flickerLights.push({light:entryLight, base:1.0});
-
-  // ---------------- OPS ----------------
-  buildSlab(0,-18,14,14, mat(0x33352e,0.8,0.1), mat(0x202220,0.9,0));
-  // north wall z=-25, gap none. south z=-11 gap at corridor x[-2,2]
-  buildWall(0,-25,14,0.4, concrete());          // north
-  buildWall(-4,-11,6,0.4, concrete());          // south left of entry gap
-  buildWall(4,-11,6,0.4, concrete());           // south right
-  buildWall(-7,-18,0.4,14, concrete());         // west (has corridor gap z[-20,-16])
-  // actually carve west wall around corridor_oa gap:
-  // remove single west, rebuild around z[-20,-16]
-  // (above buildWall added full west; we'll just add east here too)
-  // east wall z gap at corridor_os z[-20,-16]
-  // We rebuilt west solid — to keep simple, add corridor openings via not closing.
-  // Replace: clear strategy — build east split
-  buildWall(7,-13.5,0.4,5, concrete());         // east upper (z -11..-16)
-  buildWall(7,-22.5,0.4,5, concrete());         // east lower (z -20..-25)
-  const opsLight = new THREE.PointLight(0x9fbfb0,0.9,20,2);
-  opsLight.position.set(0,3,-18); opsLight.castShadow=true; scene.add(opsLight);
-  addBox(0.3,0.08,4, mat(0x222,0.5,0,{emissive:0xccffe0,emissiveIntensity:0.6}), 0,3.35,-18,false);
-  // desks + monitors
-  const screenG = mat(0x081008,0.4,0,{emissive:0x20ff40,emissiveIntensity:0.8});
-  const screenA = mat(0x100a04,0.4,0,{emissive:0xff8010,emissiveIntensity:0.8});
-  const deskSpots = [[-4,-14],[4,-16],[-4,-22],[4,-22]];
-  deskSpots.forEach((p,i)=>{
-    addBox(1.6,0.8,1.0, woodDesk(), p[0],0.4,p[1]);
-    addBox(1.0,0.7,0.1, (i%2?screenA:screenG), p[0],1.2,p[1]-0.35);
-    furnitureColliders.push({minX:p[0]-0.8,maxX:p[0]+0.8,minZ:p[1]-0.5,maxZ:p[1]+0.5});
-  });
-  // wall map on north wall, with hidden UV text behind
-  const map = addBox(4,2.4,0.08, mat(0x29302a,0.7,0,{emissive:0x101810,emissiveIntensity:0.2}), 1,1.6,-24.7);
-  for(let i=0;i<6;i++){
-    const pin = new THREE.Mesh(new THREE.SphereGeometry(0.05,8,8), mat(0xd44020,0.5,0,{emissive:0x802010,emissiveIntensity:0.5}));
-    pin.position.set(1-1.5+Math.random()*3, 1.6-1+Math.random()*2, -24.6); scene.add(pin);
+function speckle(ctx, w, h, count, alpha) {
+  for (let i = 0; i < count; i++) {
+    const shade = Math.random() < 0.5 ? 0 : 255;
+    ctx.fillStyle = `rgba(${shade},${shade},${shade},${Math.random() * alpha})`;
+    const size = 1 + Math.random() * 3;
+    ctx.fillRect(Math.random() * w, Math.random() * h, size, size);
   }
-  const uvText = addBox(3.0,0.5,0.04, mat(0x101010,0.5,0,{emissive:0x60a0ff,emissiveIntensity:1.4}), 1,0.7,-24.55);
-  uvText.visible=false; animObjects.uvText=uvText;
-  interactables.push({type:'map', mesh:map, id:'map'});
-  // chalkboard east wall (x=7)
-  addBox(0.08,1.6,3, mat(0x1a2a1a,0.85,0,{emissive:0x0a140a,emissiveIntensity:0.1}), 6.85,1.7,-18);
+}
 
-  // ---------------- SERVER ----------------
-  buildSlab(16,-18,10,12, metalPanel(), mat(0x1a2024,0.8,0.3));
-  buildWall(16,-24,10,0.4, metalPanel());       // north
-  buildWall(16,-12,10,0.4, metalPanel());       // south
-  buildWall(21,-18,0.4,12, metalPanel());       // east upper/full? carve corridor_sa z[-28..-24] is south side -> handled below
-  // west wall has corridor_os gap z[-20,-16]
-  buildWall(11,-13.5,0.4,3, metalPanel());      // west upper
-  buildWall(11,-22.5,0.4,3, metalPanel());      // west lower
-  // south wall already at -12; north -24 gap for corridor_sa? corridor_sa x[14,18] z[-28,-24] connects north of server. So north wall needs gap.
-  // rebuild north wall with gap x[14,18]
-  // (the buildWall above for north is solid; add overlapping is fine but leaves no gap)
-  // To create gap, instead we just won't worry — provide opening by adding side pieces:
-  // We'll trust corridor; remove conflicts by making north wall two pieces:
-  // Note: previous solid north added. Acceptable visually; corridor still walkable since walls don't block movement (movement uses WALKABLE).
-  // server racks
-  const rackMat = mat(0x202428,0.4,0.6);
-  const ledColors=[0x40ff40,0xff4040,0x40a0ff];
-  const rackSpots=[[13,-14],[13,-22],[19,-14],[19,-22]];
-  rackSpots.forEach(p=>{
-    const rack=addBox(1.2,2.6,0.8,rackMat,p[0],1.3,p[1]);
-    furnitureColliders.push({minX:p[0]-0.7,maxX:p[0]+0.7,minZ:p[1]-0.5,maxZ:p[1]+0.5});
-    for(let i=0;i<6;i++){
-      const c=ledColors[i%3];
-      const led=new THREE.Mesh(new THREE.BoxGeometry(0.08,0.08,0.02),
-        mat(c,0.3,0,{emissive:c,emissiveIntensity:1}));
-      led.position.set(p[0]-0.4+(i%2)*0.8, 0.4+Math.floor(i/2)*0.6, p[1]+0.42);
-      scene.add(led); animObjects.serverLEDs.push({mesh:led,t:Math.random()*0.6+0.3,acc:0,on:true});
+function fill(ctx, color, x, y, w, h) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, w, h);
+}
+
+const PATTERNS = {
+  concrete(ctx, w, h) {
+    fill(ctx, '#8d8b85', 0, 0, w, h);
+    for (let i = 0; i < 40; i++) {
+      const x = Math.random() * w, y = Math.random() * h, r = 20 + Math.random() * 60;
+      const stain = ctx.createRadialGradient(x, y, 0, x, y, r);
+      stain.addColorStop(0, 'rgba(40,36,30,0.07)');
+      stain.addColorStop(1, 'rgba(40,36,30,0)');
+      fill(ctx, stain, x - r, y - r, r * 2, r * 2);
     }
-    const bl=new THREE.PointLight(0x40ff60,0.4,5,2); bl.position.set(p[0],1.6,p[1]+0.6); scene.add(bl);
-    animObjects.serverLEDs.push({light:bl,t:Math.random()*0.5+0.3,acc:0,on:true,baseInt:0.4});
-  });
-  // cables on floor
-  addBox(3,0.06,0.2, mat(0x111,0.9,0), 16,0.03,-18); furnitureColliders.push({minX:14.5,maxX:17.5,minZ:-18.2,maxZ:-17.8});
-  // terminal
-  const term=addBox(1.0,1.2,0.6, mat(0x2a2e30,0.4,0.5), 20,0.6,-13);
-  const termScreen=addBox(0.8,0.6,0.05, mat(0x021008,0.3,0,{emissive:0x30ff80,emissiveIntensity:0.7}), 20,1.4,-12.7);
-  furnitureColliders.push({minX:19.4,maxX:20.6,minZ:-13.4,maxZ:-12.6});
-  interactables.push({type:'terminal', mesh:termScreen, id:'server_terminal'});
-  const servLight=new THREE.PointLight(0xc0d8ff,0.7,18,2); servLight.position.set(16,3,-18); servLight.castShadow=true; scene.add(servLight);
+    speckle(ctx, w, h, 9000, 0.14);
+    fill(ctx, 'rgba(0,0,0,0.3)', 0, h - 3, w, 3);
+    fill(ctx, 'rgba(0,0,0,0.3)', w - 3, 0, 3, h);
+    for (const x of [w * 0.15, w * 0.85]) {
+      for (const y of [h * 0.2, h * 0.8]) {
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.beginPath();
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  },
+  metal(ctx, w, h) {
+    fill(ctx, '#77848a', 0, 0, w, h);
+    for (let y = 0; y < h; y += 2) fill(ctx, `rgba(255,255,255,${Math.random() * 0.09})`, 0, y, w, 1);
+    for (let x = 0; x < w; x += w / 2) {
+      fill(ctx, '#2c353a', x, 0, 4, h);
+      fill(ctx, '#a9b6bb', x + 4, 0, 2, h);
+      for (let y = 20; y < h; y += 72) fill(ctx, '#303a3f', x + 12, y, 7, 7);
+    }
+    fill(ctx, '#2c353a', 0, h * 0.66, w, 4);
+    speckle(ctx, w, h, 2000, 0.1);
+  },
+  tiles(ctx, w, h) {
+    const size = w / 4;
+    for (let x = 0; x < 4; x++) {
+      for (let y = 0; y < 4; y++) {
+        const tone = 105 + Math.floor(Math.random() * 22);
+        fill(ctx, `rgb(${tone},${tone - 5},${tone - 14})`, x * size, y * size, size, size);
+        fill(ctx, '#2e2a24', x * size, y * size, size, 3);
+        fill(ctx, '#2e2a24', x * size, y * size, 3, size);
+      }
+    }
+    speckle(ctx, w, h, 6000, 0.12);
+  },
+  plate(ctx, w, h) {
+    fill(ctx, '#454d52', 0, 0, w, h);
+    ctx.strokeStyle = '#7a868c';
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    for (let x = 0; x < 8; x++) {
+      for (let y = 0; y < 8; y++) {
+        const cx = (x + 0.5) * w / 8, cy = (y + 0.5) * h / 8;
+        const dir = (x + y) % 2 ? 1 : -1;
+        ctx.beginPath();
+        ctx.moveTo(cx - 14, cy - 14 * dir);
+        ctx.lineTo(cx + 14, cy + 14 * dir);
+        ctx.stroke();
+      }
+    }
+    speckle(ctx, w, h, 3000, 0.12);
+  },
+  wood(ctx, w, h) {
+    fill(ctx, '#7a5433', 0, 0, w, h);
+    for (let i = 0; i < 140; i++) {
+      const y = Math.random() * h;
+      ctx.strokeStyle = `rgba(45,24,8,${0.15 + Math.random() * 0.35})`;
+      ctx.lineWidth = 1 + Math.random() * 2;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.bezierCurveTo(w * 0.3, y + Math.random() * 10 - 5, w * 0.7, y + Math.random() * 10 - 5, w, y);
+      ctx.stroke();
+    }
+  },
+  brick(ctx, w, h) {
+    fill(ctx, '#3a302a', 0, 0, w, h);
+    const bh = h / 8, bw = w / 4;
+    for (let row = 0; row < 8; row++) {
+      for (let col = -1; col < 4; col++) {
+        const tone = Math.floor(Math.random() * 30);
+        fill(ctx, `rgb(${125 + tone},${58 + tone / 2},${42})`,
+          col * bw + (row % 2 ? bw / 2 : 0) + 3, row * bh + 3, bw - 6, bh - 6);
+      }
+    }
+    speckle(ctx, w, h, 4000, 0.18);
+  },
+};
 
-  // ---------------- ANOMALY ----------------
-  buildSlab(16,-34,12,12, mat(0x2c2a2e,0.8,0.1), mat(0x18161a,0.9,0));
-  buildWall(16,-40,12,0.4, concrete());         // north
-  buildWall(10,-34,0.4,12, concrete());         // west
-  buildWall(22,-34,0.4,12, concrete());         // east
-  // south wall z=-28 gap for corridor_sa x[14,18]
-  buildWall(11.5,-28,3,0.4, concrete());        // south left
-  buildWall(20,-28,4,0.4, concrete());          // south right
-  // door frame to solid brick (decorative dead-end on east wall)
-  addBox(0.5,2.4,1.2, mat(0x6a3a2a,0.9,0,{emissive:0x1a0a05,emissiveIntensity:0.1}), 21.7,1.2,-32);
-  addBox(0.3,2.0,1.0, mat(0x402018,0.95,0), 22.05,1.0,-32); // brick behind
-  // clock on north wall (group), hand rotates backwards
-  const clockGrp=new THREE.Group(); clockGrp.position.set(16,2.2,-39.7);
-  const face=new THREE.Mesh(new THREE.CylinderGeometry(0.7,0.7,0.08,24),
-    mat(0xddddcc,0.6,0,{emissive:0x222218,emissiveIntensity:0.3}));
-  face.rotation.x=Math.PI/2; clockGrp.add(face);
-  const hourHand=box(0.06,0.4,0.04, mat(0x111,0.5,0)); hourHand.position.set(0,0.0,0.05);
-  hourHand.geometry.translate(0,0.2,0); clockGrp.add(hourHand);
-  const minHand=box(0.04,0.6,0.04, mat(0x222,0.5,0)); minHand.geometry.translate(0,0.3,0);
-  minHand.position.z=0.05; clockGrp.add(minHand);
-  scene.add(clockGrp); animObjects.clockHand={hour:hourHand,min:minHand,group:clockGrp};
-  interactables.push({type:'clock', mesh:face, id:'clock', wpos:new THREE.Vector3(16,2.2,-39.7)});
-  // chair attached to ceiling
-  const ceilChair=new THREE.Group(); ceilChair.position.set(13,3.2,-32);
-  ceilChair.add(box(0.6,0.1,0.6, woodDesk()));
-  const cback=box(0.6,0.7,0.1, woodDesk()); cback.position.set(0,0.35,-0.25); ceilChair.add(cback);
-  ceilChair.rotation.x=Math.PI; scene.add(ceilChair);
-  // heavy fog handled per-room
-  const anomLight=new THREE.PointLight(0xa890c0,0.5,16,2); anomLight.position.set(16,3,-34); scene.add(anomLight);
-  // secret door (initially invisible)
-  const secretDoor=addBox(3.0,2.6,0.3, mat(0x222,0.6,0.2,{emissive:0x402030,emissiveIntensity:0.4}), 17,1.3,-40.2);
-  secretDoor.visible=false; animObjects.secretDoor=secretDoor;
-  // secret room behind (z<-40)
-  buildSlab(17,-42,4,4, mat(0x201822,0.8,0), mat(0x100a14,0.9,0));
-  buildWall(17,-44,4,0.4, concrete());
-  buildWall(15,-42,0.4,4, concrete());
-  buildWall(19,-42,0.4,4, concrete());
-  // chair + light + final logbook in secret room
-  const fchair=new THREE.Group(); fchairBuild(fchair); fchair.position.set(17,0,-43); scene.add(fchair);
-  const fLight=new THREE.PointLight(0xfff0d0,1.2,8,2); fLight.position.set(17,2.5,-42); fLight.castShadow=true; scene.add(fLight);
-  const finalBook=addBox(0.4,0.1,0.3, mat(0x4a3830,0.7,0,{emissive:0x201810,emissiveIntensity:0.4}), 17,0.6,-42.5);
-  interactables.push({type:'finallog', mesh:finalBook, id:'finallog'});
-
-  // ---------------- ARCHIVE ----------------
-  buildSlab(-16,-18,10,12, mat(0x3a3024,0.8,0.1), mat(0x231d14,0.9,0));
-  buildWall(-16,-24,10,0.4, concrete());        // north
-  buildWall(-16,-12,10,0.4, concrete());        // south
-  buildWall(-21,-18,0.4,12, concrete());        // west
-  // east wall x=-11 gap for corridor_oa z[-20,-16]
-  buildWall(-11,-13.5,0.4,5, concrete());
-  buildWall(-11,-22.5,0.4,5, concrete());
-  // north wall gap for corridor_ao x[-18,-14] z[-29,-24] (north side)
-  // filing cabinets
-  for(let i=0;i<3;i++){
-    addBox(0.9,1.6,0.6, mat(0x4a4238,0.6,0.2), -20,0.8,-14-i*2.5);
-    furnitureColliders.push({minX:-20.5,maxX:-19.5,minZ:-14-i*2.5-0.4,maxZ:-14-i*2.5+0.4});
-  }
-  // table with documents
-  addBox(2.4,0.8,1.2, woodDesk(), -15,0.4,-21);
-  furnitureColliders.push({minX:-16.2,maxX:-13.8,minZ:-21.7,maxZ:-20.3});
-  // screen on wall + projector
-  const archScreen=addBox(2.6,1.8,0.05, mat(0xf0f0e8,0.4,0,{emissive:0xf0f0e8,emissiveIntensity:0.5}), -16,1.7,-23.7);
-  // projector with photo developing canvas texture
-  const projC=document.createElement('canvas'); projC.width=256; projC.height=256;
-  const projTex=new THREE.CanvasTexture(projC);
-  drawPhoto(projC,0);
-  const photoPlane=new THREE.Mesh(new THREE.PlaneGeometry(2.2,1.5), new THREE.MeshStandardMaterial({map:projTex,emissive:0x888888,emissiveMap:projTex,emissiveIntensity:0.6}));
-  photoPlane.position.set(-16,1.7,-23.6); scene.add(photoPlane);
-  animObjects.projectorCanvas=projC; animObjects.projectorTex=projTex; animObjects.photoMesh=photoPlane;
-  const proj=addBox(0.5,0.3,0.7, mat(0x222,0.5,0.4), -16,2.6,-16);
-  const spot=new THREE.SpotLight(0xfff0d0,1.2,16,Math.PI/8,0.4,1.5);
-  spot.position.set(-16,2.6,-16); spot.target.position.set(-16,1.7,-23.7);
-  scene.add(spot); scene.add(spot.target);
-  interactables.push({type:'projector', mesh:proj, id:'projector'});
-  const archLight=new THREE.PointLight(0xffcc88,0.6,16,2); archLight.position.set(-16,3,-18); archLight.castShadow=true; scene.add(archLight);
-
-  // ---------------- OBS DECK ----------------
-  buildSlab(-16,-34,12,10, mat(0x1c1c20,0.8,0.1), mat(0x0e0e12,0.9,0));
-  buildWall(-22,-34,0.4,10, concrete());        // west
-  buildWall(-10,-34,0.4,10, concrete());        // east
-  // south wall z=-29 gap for corridor_ao x[-18,-14]
-  buildWall(-12.5,-29,5,0.4, concrete());
-  buildWall(-20,-29,4,0.4, concrete());
-  // north = big window frame (z=-39)
-  const frameM=mat(0x222,0.4,0.5);
-  addBox(12,0.4,0.3, frameM, -16,0.5,-39);
-  addBox(12,0.4,0.3, frameM, -16,3.0,-39);
-  addBox(0.4,2.6,0.3, frameM, -22,1.8,-39);
-  addBox(0.4,2.6,0.3, frameM, -10,1.8,-39);
-  addBox(0.2,2.6,0.3, frameM, -16,1.8,-39);
-  // floating shapes beyond window (dark void)
-  const voidM=mat(0x44444a,0.9,0.1);
-  for(let i=0;i<10;i++){
-    let g;
-    const r=i%3;
-    if(r===0) g=new THREE.IcosahedronGeometry(0.6,0);
-    else if(r===1) g=new THREE.TorusGeometry(0.5,0.18,8,16);
-    else g=new THREE.BoxGeometry(0.8,0.8,0.8);
-    const m=new THREE.Mesh(g,voidM.clone());
-    m.position.set(-22+Math.random()*12, 0.5+Math.random()*3, -42-Math.random()*8);
-    scene.add(m);
-    animObjects.floatShapes.push({mesh:m, baseY:m.position.y, vx:(Math.random()-0.5)*0.1,
-      vz:(Math.random()-0.5)*0.1, ph:Math.random()*6.28, rs:(Math.random()-0.5)*0.3});
-  }
-  // mirror symbol on far wall (z=-44, beyond void backdrop) — projected
-  const symGrp=new THREE.Group(); symGrp.position.set(-16,1.8,-43.5);
-  const ring=new THREE.Mesh(new THREE.TorusGeometry(0.8,0.06,8,32), mat(0x000,0.5,0,{emissive:0x80c0ff,emissiveIntensity:1.5}));
-  symGrp.add(ring);
-  const slash=box(0.06,1.8,0.04, mat(0x000,0.5,0,{emissive:0x80c0ff,emissiveIntensity:1.5})); slash.rotation.z=Math.PI/4; symGrp.add(slash);
-  symGrp.visible=false; scene.add(symGrp); animObjects.mirrorSymbol=symGrp;
-  interactables.push({type:'window', mesh:null, id:'obswindow', wpos:new THREE.Vector3(-16,1.8,-39)});
-  const obsLight=new THREE.PointLight(0x4060a0,0.3,14,2); obsLight.position.set(-16,3,-33); scene.add(obsLight);
-
-  buildItems();
+function standard(options) {
+  return new THREE.MeshStandardMaterial(Object.assign({ roughness: 0.8, metalness: 0 }, options));
+}
+function paint(color, roughness, metalness) {
+  return standard({ color, roughness: roughness === undefined ? 0.7 : roughness, metalness: metalness || 0 });
+}
+function glow(color, intensity) {
+  return standard({ color: 0x111111, emissive: color, emissiveIntensity: intensity || 1 });
+}
+function decal(texture, options) {
+  return standard(Object.assign({ map: texture, roughness: 0.6 }, options));
 }
 
-function fchairBuild(g){
-  g.add(box(0.5,0.1,0.5, woodDesk()).translateY(0.45));
-  const back=box(0.5,0.7,0.1, woodDesk()); back.position.set(0,0.8,-0.2); g.add(back);
-  [[-.2,-.2],[.2,-.2],[-.2,.2],[.2,.2]].forEach(p=>{
-    const leg=box(0.06,0.45,0.06, woodDesk()); leg.position.set(p[0],0.22,p[1]); g.add(leg);
-  });
-}
-
-function buildItems(){
-  ITEM_DEFS.forEach(def=>{
-    const geo = def.id.startsWith('keycard') || def.id==='disk' || def.id==='photo'
-      ? new THREE.BoxGeometry(0.3,0.04,0.2)
-      : new THREE.IcosahedronGeometry(0.16,0);
-    const m=new THREE.Mesh(geo, mat(def.color,0.5,0.3,{emissive:def.emissive,emissiveIntensity:0.6}));
-    m.position.set(def.pos[0],def.pos[1],def.pos[2]); m.castShadow=true;
-    scene.add(m);
-    itemMeshes[def.id]={mesh:m, def:def, baseY:def.pos[1]};
-    interactables.push({type:'pickup', mesh:m, id:def.id});
-  });
-}
-
-// Develops photo on canvas (t 0..1)
-function drawPhoto(c,t){
-  const ctx=c.getContext('2d');
-  ctx.fillStyle='#d8d0b0'; ctx.fillRect(0,0,256,256);
-  if(t>0){
-    ctx.globalAlpha=Math.min(1,t);
-    // a face silhouette emerging
-    ctx.fillStyle='#5a5040'; ctx.fillRect(0,0,256,256);
-    ctx.fillStyle='#9a9080'; ctx.beginPath(); ctx.arc(128,110,55,0,6.28); ctx.fill();
-    ctx.fillStyle='#3a342a'; ctx.fillRect(80,90,20,8); ctx.fillRect(156,90,20,8);
-    ctx.fillStyle='#c0b090'; ctx.font='14px monospace'; ctx.fillText('R. KOVACS — 1981',55,210);
-    ctx.globalAlpha=1;
-  }
+function createMaterials() {
+  // Surface textures are tiled in world units by worldUV(), so one texture fits every size.
+  const surface = (pattern, options) => {
+    const map = canvasTexture(512, 512, PATTERNS[pattern]);
+    return standard(Object.assign({ map, bumpMap: map, bumpScale: 0.015 }, options));
+  };
+  return {
+    concrete: surface('concrete', { roughness: 0.92 }),
+    ceiling: surface('concrete', { color: 0x777777, roughness: 0.95 }),
+    metal: surface('metal', { roughness: 0.45, metalness: 0.35 }),
+    tiles: surface('tiles', { roughness: 0.7 }),
+    plate: surface('plate', { roughness: 0.5, metalness: 0.35 }),
+    wood: surface('wood', { roughness: 0.65 }),
+    brick: surface('brick', { roughness: 0.95 }),
+    steel: paint(0x8a949a, 0.35, 0.6),
+    darkSteel: paint(0x252a2e, 0.45, 0.5),
+    black: paint(0x0c0c0e, 0.8),
+    olive: paint(0x4d5434, 0.7),
+    brass: paint(0xc8a24a, 0.3, 0.7),
+    cloth: paint(0x6a6248, 0.95),
+    paper: paint(0xe6dcc0, 0.9),
+    leather: paint(0x5a2f22, 0.75),
+    red: paint(0xa02a20, 0.6),
+    white: paint(0xd8d8d0, 0.5),
+    stone: paint(0x5d5d66, 0.9),
+  };
 }
 
 // ===========================================================================
-// AUDIO
+// GEOMETRY HELPERS
 // ===========================================================================
-function initAudio(){
-  const A=GameState.audio;
-  if(A.ctx) return;
-  try{
-    A.ctx=new (window.AudioContext||window.webkitAudioContext)();
-    A.masterGain=A.ctx.createGain(); A.masterGain.gain.value=0.5; A.masterGain.connect(A.ctx.destination);
-    const defs={entry:[55,57],ops:[48,51],server:[40,43],anomaly:[33,36.5],archive:[52,55],obs:[45,47]};
-    for(const k in defs) A.drones[k]=createRoomDrone(defs[k][0],defs[k][1]);
-  }catch(e){ console.error('Audio init failed',e); }
+let MAT;
+
+function worldUV(geometry, w, h, d, metresPerTile) {
+  const uv = geometry.attributes.uv;
+  const faceSizes = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
+  for (let face = 0; face < 6; face++) {
+    for (let corner = 0; corner < 4; corner++) {
+      const i = face * 4 + corner;
+      uv.setXY(i, uv.getX(i) * faceSizes[face][0] / metresPerTile, uv.getY(i) * faceSizes[face][1] / metresPerTile);
+    }
+  }
 }
-function createRoomDrone(f1,f2){
-  const ctx=GameState.audio.ctx;
-  const osc1=ctx.createOscillator(), osc2=ctx.createOscillator();
-  osc1.type='sine'; osc2.type='triangle';
-  osc1.frequency.value=f1; osc2.frequency.value=f2;
-  const g=ctx.createGain(); g.gain.value=0;
-  osc1.connect(g); osc2.connect(g); g.connect(GameState.audio.masterGain);
-  osc1.start(); osc2.start();
+
+function box(parent, w, h, d, material, x, y, z) {
+  const geometry = new THREE.BoxGeometry(w, h, d);
+  if (material.map) worldUV(geometry, w, h, d, 2);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+function cylinder(parent, radius, height, material, x, y, z, segments) {
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, height, segments || 24), material);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+function plane(parent, w, h, material, x, y, z, rotationY) {
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), material);
+  mesh.position.set(x, y, z);
+  mesh.rotation.y = rotationY || 0;
+  mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+function group(parent, x, y, z) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  parent.add(g);
   return g;
 }
-function setRoomDrone(room){
-  const A=GameState.audio; if(!A.ctx) return;
-  if(A.activeDrone===room) return;
-  const now=A.ctx.currentTime;
-  for(const k in A.drones){
-    const target = (k===room)?0.12:0.0;
-    A.drones[k].gain.cancelScheduledValues(now);
-    A.drones[k].gain.linearRampToValueAtTime(target, now+2.0);
-  }
-  A.activeDrone=room;
+
+// Axis-aligned collision footprint on the floor plane.
+function addCollider(x, z, w, d) {
+  const collider = { minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2 };
+  world.colliders.push(collider);
+  return collider;
 }
-function tone(freq,dur,type,vol){
-  const A=GameState.audio; if(!A.ctx) return;
-  const o=A.ctx.createOscillator(), g=A.ctx.createGain();
-  o.type=type||'sine'; o.frequency.value=freq;
-  g.gain.setValueAtTime(vol||0.2,A.ctx.currentTime);
-  g.gain.exponentialRampToValueAtTime(0.001,A.ctx.currentTime+dur);
-  o.connect(g); g.connect(A.masterGain); o.start();
-  o.stop(A.ctx.currentTime+dur+0.02);
+function removeCollider(collider) {
+  world.colliders.splice(world.colliders.indexOf(collider), 1);
 }
-function playPickupChime(){ tone(349,0.12,'sine',0.18); setTimeout(()=>tone(440,0.12,'sine',0.18),80); setTimeout(()=>tone(523,0.16,'sine',0.18),160); }
-function playClick(){ tone(200,0.05,'sine',0.18); }
-function playChime(){ tone(660,0.18,'triangle',0.16); setTimeout(()=>tone(880,0.22,'triangle',0.14),120); }
-function playFootstep(metal){
-  const A=GameState.audio; if(!A.ctx) return;
-  const buf=A.ctx.createBuffer(1,800,A.ctx.sampleRate);
-  const d=buf.getChannelData(0); for(let i=0;i<800;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/800,3);
-  const src=A.ctx.createBufferSource(); src.buffer=buf;
-  const g=A.ctx.createGain(); g.gain.value=metal?0.12:0.07;
-  const f=A.ctx.createBiquadFilter(); f.type='bandpass'; f.frequency.value=metal?2200:900;
-  src.connect(f); f.connect(g); g.connect(A.masterGain); src.start();
+
+// A wall runs between two points that share either x or z. Mesh and collider come from the same numbers.
+function wall(x1, z1, x2, z2, material) {
+  const t = Config.WALL_THICKNESS;
+  const w = Math.abs(x2 - x1) || t, d = Math.abs(z2 - z1) || t;
+  const x = (x1 + x2) / 2, z = (z1 + z2) / 2;
+  const mesh = box(scene, w, Config.CEILING, d, material, x, Config.CEILING / 2, z);
+  world.blockers.push(mesh);
+  return { mesh, collider: addCollider(x, z, w, d) };
 }
-function playMorse(){
-  // S-O-M-E-T-H-I-N-G
-  const map={S:'...',O:'---',M:'--',E:'.',T:'-',H:'....',I:'..',N:'-.',G:'--.'};
-  const seq='SOMETHING'; let t=0;
-  for(const ch of seq){
-    for(const sym of map[ch]){
-      const dur=sym==='.'?0.08:0.22;
-      setTimeout(((d)=>()=>tone(620,d,'square',0.06))(dur), t*1000);
-      t+=dur+0.08;
-    }
-    t+=0.25;
-  }
+
+function slab(x1, x2, z1, z2, floorMaterial, ceilingMaterial) {
+  const w = x2 - x1, d = z2 - z1, x = (x1 + x2) / 2, z = (z1 + z2) / 2;
+  box(scene, w, 0.2, d, floorMaterial, x, -0.1, z).castShadow = false;
+  box(scene, w, 0.2, d, ceilingMaterial, x, Config.CEILING + 0.1, z).castShadow = false;
+}
+
+function makeInteractable(object, info) {
+  object.userData.interact = info;
+  world.interactables.push(object);
+}
+function removeInteractable(object) {
+  const i = world.interactables.indexOf(object);
+  if (i >= 0) world.interactables.splice(i, 1);
 }
 
 // ===========================================================================
-// UI HELPERS
+// PROPS
 // ===========================================================================
-const $=id=>document.getElementById(id);
-function show(id){ const e=$(id); if(e) e.classList.remove('hidden'); }
-function hide(id){ const e=$(id); if(e) e.classList.add('hidden'); }
-function notify(text){
-  const n=$('notify'); if(!n) return;
-  const d=document.createElement('div'); d.className='notif'; d.textContent=text;
-  n.appendChild(d); setTimeout(()=>{ d.style.opacity='0'; d.style.transition='opacity .6s'; }, 2600);
-  setTimeout(()=>{ if(d.parentNode) d.parentNode.removeChild(d); }, 3400);
-}
-function hudMsg(text,dur){
-  const m=$('hudMsg'); if(!m) return; m.textContent=text; m.style.opacity='1';
-  clearTimeout(m._t); m._t=setTimeout(()=>m.style.opacity='0', dur||2000);
-}
-function setPrompt(text){
-  const p=$('prompt'); if(!p) return;
-  if(text){ p.textContent=text; p.style.opacity='1'; } else { p.style.opacity='0'; }
+function table(x, z, w, d) {
+  const g = group(scene, x, 0, z);
+  box(g, w, 0.08, d, MAT.wood, 0, 0.76, 0);
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) box(g, 0.08, 0.72, 0.08, MAT.darkSteel, sx * (w / 2 - 0.1), 0.36, sz * (d / 2 - 0.1));
+  }
+  addCollider(x, z, w, d);
 }
 
-// ===========================================================================
-// CODEX
-// ===========================================================================
-function discover(id){
-  if(GameState.discovered.has(id)) return;
-  GameState.discovered.add(id);
-  GameState.codex.push(id);
-  notify('CODEX UPDATED');
-  playChime();
-  updateCodexCounter();
-  renderCodex();
+function chair(parent, x, y, z) {
+  const g = group(parent, x, y, z);
+  box(g, 0.5, 0.07, 0.5, MAT.wood, 0, 0.47, 0);
+  box(g, 0.5, 0.55, 0.06, MAT.wood, 0, 0.8, -0.22);
+  for (const sx of [-0.2, 0.2]) {
+    for (const sz of [-0.2, 0.2]) box(g, 0.05, 0.45, 0.05, MAT.darkSteel, sx, 0.22, sz);
+  }
+  return g;
 }
-function updateCodexCounter(){
-  const c=$('codexCounter'); if(c) c.textContent='ENTRIES: '+GameState.discovered.size+' / 8';
+
+function crate(x, z) {
+  box(scene, 0.7, 0.8, 0.7, MAT.olive, x, 0.4, z);
+  for (const y of [0.12, 0.68]) box(scene, 0.73, 0.06, 0.73, MAT.darkSteel, x, y, z);
+  addCollider(x, z, 0.7, 0.7);
 }
-function renderCodex(){
-  const list=$('codexList'); if(!list) return; list.innerHTML='';
-  CODEX_DEFS.forEach(def=>{
-    const found=GameState.discovered.has(def.id);
-    const card=document.createElement('div');
-    card.className='codex-card'+(found?'':' locked');
-    card.innerHTML='<div class="ch">'+def.icon+' '+(found?def.title:'???')+'</div>'+
-      '<div class="ct">'+(found?'':'CLASSIFIED — not yet observed.')+'</div>';
-    list.appendChild(card);
-    if(found){
-      const ct=card.querySelector('.ct');
-      typewriter(ct, def.text);
-    }
+
+function screenTexture(color, lines) {
+  return canvasTexture(256, 192, (ctx, w, h) => {
+    fill(ctx, '#031006', 0, 0, w, h);
+    ctx.fillStyle = color;
+    ctx.font = '15px monospace';
+    lines.forEach((line, i) => ctx.fillText(line, 12, 26 + i * 22));
+    for (let y = 0; y < h; y += 4) fill(ctx, 'rgba(0,0,0,0.35)', 0, y, w, 2);
   });
 }
-function typewriter(el,text){
-  if(el._tw) clearInterval(el._tw);
-  el.textContent=''; let i=0;
-  el._tw=setInterval(()=>{ el.textContent=text.slice(0,i++); if(i>text.length){ clearInterval(el._tw); el._tw=null; } }, 12);
+
+function screenMaterial(color, lines) {
+  const map = screenTexture(color, lines);
+  return standard({ color: 0x000000, emissive: 0xffffff, emissiveMap: map, emissiveIntensity: 0.9, roughness: 0.3 });
+}
+
+function monitor(x, z, color) {
+  box(scene, 0.8, 0.62, 0.45, MAT.darkSteel, x, 1.17, z);
+  box(scene, 0.3, 0.08, 0.3, MAT.darkSteel, x, 0.83, z);
+  plane(scene, 0.66, 0.48, screenMaterial(color, ['SWEEP 41.7 MHz', 'SIGNAL ......... ?', 'BEARING 007', '> _']),
+    x, 1.18, z + 0.231);
+  box(scene, 0.6, 0.03, 0.2, MAT.black, x, 0.815, z + 0.4);
+}
+
+function sign(text, x, y, z, rotationY) {
+  const map = canvasTexture(512, 128, (ctx, w, h) => {
+    fill(ctx, '#c9a227', 0, 0, w, h);
+    fill(ctx, '#161616', 8, 8, w - 16, h - 16);
+    ctx.fillStyle = '#e8d27a';
+    ctx.font = 'bold 46px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(text, w / 2, h / 2 + 16);
+  });
+  plane(scene, 1.6, 0.4, decal(map), x, y, z, rotationY);
+}
+
+function ceilingLamp(x, z, color) {
+  box(scene, 0.5, 0.08, 1.8, MAT.darkSteel, x, Config.CEILING - 0.04, z);
+  box(scene, 0.36, 0.04, 1.6, glow(color, 1.2), x, Config.CEILING - 0.1, z).castShadow = false;
+}
+
+// Each room gets one shadow-casting key light from the ceiling and one soft fill.
+function roomLight(x, z, color, intensity, range) {
+  const key = new THREE.SpotLight(color, intensity, range, 1.35, 0.6, 1.2);
+  key.position.set(x, Config.CEILING - 0.15, z);
+  key.target.position.set(x, 0, z);
+  key.castShadow = true;
+  key.shadow.mapSize.set(512, 512);
+  key.shadow.bias = -0.002;
+  key.shadow.radius = 3;
+  const soft = new THREE.PointLight(color, intensity * 0.45, range, 1.6);
+  soft.position.set(x, 2.4, z);
+  scene.add(key, key.target, soft);
+  return key;
 }
 
 // ===========================================================================
-// INVENTORY
+// ROOMS
 // ===========================================================================
-const LINKED = { dogtags:'photo', photo:'dogtags', patch:'anomaly_patch', anomaly_patch:'patch' };
-let examineRenderer=null, examineScene=null, examineCam=null, examineMesh=null;
-function setupExamine(){
-  const c=$('examineCanvas');
-  examineRenderer=new THREE.WebGLRenderer({canvas:c,antialias:true,alpha:true});
-  examineRenderer.setSize(200,200);
-  examineScene=new THREE.Scene();
-  examineCam=new THREE.PerspectiveCamera(45,1,0.1,10); examineCam.position.set(0,0,2);
-  const l1=new THREE.DirectionalLight(0xffffff,1); l1.position.set(2,3,4); examineScene.add(l1);
-  examineScene.add(new THREE.AmbientLight(0x404040,1.2));
+function buildShell() {
+  const C = MAT.concrete, S = MAT.metal, roof = MAT.ceiling;
+  // Floors and ceilings
+  slab(-5, 5, -5, 5, MAT.tiles, roof);
+  slab(-2, 2, -11, -5, MAT.tiles, roof);
+  slab(-7, 7, -25, -11, MAT.tiles, roof);
+  slab(7, 11, -20, -16, MAT.plate, roof);
+  slab(11, 21, -24, -12, MAT.plate, roof);
+  slab(14, 18, -28, -24, MAT.plate, roof);
+  slab(10, 22, -40, -28, MAT.tiles, roof);
+  slab(15, 19, -44, -40, MAT.wood, roof);
+  slab(-11, -7, -20, -16, MAT.tiles, roof);
+  slab(-21, -11, -24, -12, MAT.wood, roof);
+  slab(-18, -14, -29, -24, MAT.tiles, roof);
+  slab(-22, -10, -39, -29, MAT.plate, roof);
+  slab(7, 9, -14, -12, MAT.tiles, roof);
+
+  // Entry and its corridor
+  wall(-5, 5, 5, 5, C); wall(-5, -5, -5, 5, C); wall(5, -5, 5, 5, C);
+  wall(-5, -5, -2, -5, C); wall(2, -5, 5, -5, C);
+  wall(-2, -11, -2, -5, C); wall(2, -11, 2, -5, C);
+  // Operations room
+  wall(-7, -25, 7, -25, C);
+  wall(-7, -11, -2, -11, C); wall(2, -11, 7, -11, C);
+  wall(-7, -16, -7, -11, C); wall(-7, -25, -7, -20, C);
+  wall(7, -25, 7, -20, C); wall(7, -16, 7, -14, C); wall(7, -12, 7, -11, C);
+  // Hidden alcove behind the false wall
+  world.falseWall = wall(7, -14, 7, -12, C);
+  wall(7, -14, 9, -14, C); wall(7, -12, 9, -12, C); wall(9, -14, 9, -12, C);
+  // Ops to server, server room
+  wall(7, -20, 11, -20, S); wall(7, -16, 11, -16, S);
+  wall(11, -16, 11, -12, S); wall(11, -24, 11, -20, S);
+  wall(11, -12, 21, -12, S); wall(21, -24, 21, -12, S);
+  wall(11, -24, 14, -24, S); wall(18, -24, 21, -24, S);
+  // Server to anomaly, anomaly chamber, sealed room
+  wall(14, -28, 14, -24, S); wall(18, -28, 18, -24, S);
+  wall(10, -28, 14, -28, C); wall(18, -28, 22, -28, C);
+  wall(10, -40, 10, -28, C); wall(22, -40, 22, -28, C);
+  wall(10, -40, 15, -40, C); wall(19, -40, 22, -40, C);
+  wall(15, -44, 19, -44, C); wall(15, -44, 15, -40, C); wall(19, -44, 19, -40, C);
+  // Ops to archive, archive
+  wall(-11, -20, -7, -20, C); wall(-11, -16, -7, -16, C);
+  wall(-11, -16, -11, -12, C); wall(-11, -24, -11, -20, C);
+  wall(-21, -12, -11, -12, C); wall(-21, -24, -21, -12, C);
+  wall(-21, -24, -18, -24, C); wall(-14, -24, -11, -24, C);
+  // Archive to observation deck
+  wall(-18, -29, -18, -24, C); wall(-14, -29, -14, -24, C);
+  wall(-22, -29, -18, -29, C); wall(-14, -29, -10, -29, C);
+  wall(-22, -39, -22, -29, C); wall(-10, -39, -10, -29, C);
 }
-function renderInventory(){
-  const grid=$('invGrid'); if(!grid) return; grid.innerHTML='';
-  const inv=GameState.inventory;
-  for(let i=0;i<16;i++){
-    const slot=document.createElement('div'); slot.className='inv-slot';
-    const id=inv[i];
-    if(id){
-      const def=ITEM_DEFS.find(d=>d.id===id);
-      slot.classList.add('filled');
-      slot.textContent=def.icon;
-      if(LINKED[id] && inv.includes(LINKED[id])){
-        const ln=document.createElement('span'); ln.className='link'; ln.textContent='◈'; slot.appendChild(ln);
+
+function buildEntry() {
+  for (const x of [-1.2, 1.2]) {
+    box(scene, 0.35, 1.0, 1.2, MAT.steel, x, 0.5, 0);
+    box(scene, 0.4, 0.06, 1.25, MAT.darkSteel, x, 1.03, 0);
+    cylinder(scene, 0.03, 0.55, MAT.steel, x - Math.sign(x) * 0.42, 0.85, 0).rotation.z = Math.PI / 2;
+    addCollider(x, 0, 0.6, 1.4);
+  }
+  // Guard booth
+  box(scene, 2.2, 1.0, 0.12, MAT.olive, -3.5, 0.5, 2.4);
+  box(scene, 0.12, 1.0, 1.6, MAT.olive, -2.4, 0.5, 3.2);
+  box(scene, 2.3, 0.08, 0.4, MAT.wood, -3.5, 1.04, 2.4);
+  box(scene, 2.4, 0.12, 1.9, MAT.darkSteel, -3.5, 2.35, 3.2);
+  for (const [x, z] of [[-4.55, 2.4], [-2.4, 2.4], [-2.4, 4]]) box(scene, 0.1, 2.3, 0.1, MAT.darkSteel, x, 1.15, z);
+  chair(scene, -3.6, 0, 3.4).rotation.y = Math.PI;
+  addCollider(-3.5, 3.2, 2.4, 1.8);
+  table(3, -1, 1.1, 0.7);
+  sign('CHECKPOINT 7', 3.5, 2.6, -4.78);
+  ceilingLamp(-1.8, 0, 0xffd9a0);
+  ceilingLamp(1.8, 0, 0xffd9a0);
+  world.flickerLights.push({ light: roomLight(0, 0, 0xffb066, 1.3, 13), base: 1.3 });
+}
+
+function buildOps() {
+  for (const [x, z, color] of [[-4, -14, '#48ff6a'], [4, -16, '#ffb347'], [-4, -22, '#ffb347'], [4, -22, '#48ff6a']]) {
+    table(x, z, 1.8, 1.1);
+    monitor(x - 0.3, z - 0.25, color);
+    chair(scene, x, 0, z + 0.9).rotation.y = Math.PI;
+  }
+  table(0, -18, 1.4, 0.9);
+
+  const mapTexture = canvasTexture(512, 320, (ctx, w, h) => {
+    fill(ctx, '#b9b190', 0, 0, w, h);
+    ctx.fillStyle = '#7d8a62';
+    for (let i = 0; i < 9; i++) {
+      ctx.beginPath();
+      const cx = 40 + Math.random() * (w - 80), cy = 40 + Math.random() * (h - 80);
+      for (let a = 0; a < 6.28; a += 0.4) {
+        const r = 25 + Math.random() * 45;
+        ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
       }
-      slot.onclick=()=>examineItem(id);
+      ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(40,40,30,0.35)';
+    for (let x = 0; x < w; x += 40) ctx.strokeRect(x, -1, 40, h + 2);
+    for (let y = 0; y < h; y += 40) ctx.strokeRect(-1, y, w + 2, 40);
+    speckle(ctx, w, h, 3000, 0.15);
+  });
+  box(scene, 4.2, 2.6, 0.06, MAT.wood, 0, 1.7, -24.77);
+  const map = plane(scene, 4, 2.4, decal(mapTexture), 0, 1.7, -24.73);
+  makeInteractable(map, { type: 'map' });
+  const pinMaterial = glow(0xc4301c, 0.6);
+  for (const [x, y] of [[-1.4, 2.3], [-0.6, 1.2], [0.2, 2.0], [0.9, 1.5], [1.5, 2.4], [1.2, 0.9]]) {
+    const pin = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), pinMaterial);
+    pin.position.set(x, y, -24.69);
+    scene.add(pin);
+  }
+
+  const uvTexture = canvasTexture(512, 128, (ctx) => {
+    ctx.fillStyle = '#b9a4ff';
+    ctx.font = 'bold 44px monospace';
+    ctx.fillText("71°23'N 156°47'W", 30, 80);
+  });
+  world.uvText = plane(scene, 2.4, 0.6, new THREE.MeshBasicMaterial({ map: uvTexture, transparent: true }),
+    3.9, 1.5, -24.78);
+  world.uvText.visible = false;
+
+  const chalk = canvasTexture(512, 288, (ctx, w, h) => {
+    fill(ctx, '#1f3b2c', 0, 0, w, h);
+    speckle(ctx, w, h, 1500, 0.08);
+    ctx.fillStyle = '#e4e8da';
+    ctx.font = '28px serif';
+    ['∇×E = −∂B/∂t', 't′ = t √(1 − v²/c²)', '∮ Ψ dA = 4πr² − ε', 'Δt < 0  ??', 'ROOM 7: r ≠ constant']
+      .forEach((line, i) => ctx.fillText(line, 30 + (i % 2) * 60, 50 + i * 50));
+  });
+  box(scene, 0.06, 1.8, 3.2, MAT.wood, -6.77, 1.7, -13.4);
+  plane(scene, 3, 1.6, decal(chalk, { roughness: 0.95 }), -6.73, 1.7, -13.4, Math.PI / 2);
+
+  ceilingLamp(-3, -18, 0xd5f5e6);
+  ceilingLamp(3, -18, 0xd5f5e6);
+  roomLight(0, -18, 0xbfe0d2, 1.2, 17);
+}
+
+function buildServerRoom() {
+  const front = canvasTexture(256, 512, (ctx, w, h) => {
+    fill(ctx, '#20262b', 0, 0, w, h);
+    for (let y = 14; y < h - 30; y += 48) {
+      fill(ctx, '#333c42', 14, y, w - 28, 40);
+      fill(ctx, '#0d1012', 130, y + 8, 90, 24);
+      for (let x = 134; x < 216; x += 8) fill(ctx, '#414b52', x, y + 10, 4, 20);
+      fill(ctx, '#8b979e', 20, y + 16, 6, 6);
+      fill(ctx, '#8b979e', w - 26, y + 16, 6, 6);
+    }
+  });
+  const racks = [[13, -14], [13, -20.5], [19, -14], [19, -22]];
+  const perRack = 12;
+  world.leds = new THREE.InstancedMesh(new THREE.BoxGeometry(0.05, 0.035, 0.02),
+    new THREE.MeshBasicMaterial(), racks.length * perRack);
+  const matrix = new THREE.Matrix4();
+  const colors = [0x40ff60, 0xffb020, 0x40a0ff];
+  racks.forEach(([x, z], r) => {
+    box(scene, 1.2, 2.7, 0.8, MAT.darkSteel, x, 1.35, z);
+    plane(scene, 1.1, 2.6, decal(front, { metalness: 0.3 }), x, 1.35, z + 0.405);
+    addCollider(x, z, 1.2, 0.8);
+    for (let i = 0; i < perRack; i++) {
+      const index = r * perRack + i;
+      matrix.setPosition(x - 0.38 + (i % 3) * 0.09, 0.45 + Math.floor(i / 3) * 0.56, z + 0.42);
+      world.leds.setMatrixAt(index, matrix);
+      world.leds.setColorAt(index, new THREE.Color(colors[i % 3]));
+      world.ledTimers.push({ color: colors[i % 3], on: true, left: Math.random() });
+    }
+  });
+  scene.add(world.leds);
+
+  // Floor cable run
+  for (const z of [-18.1, -17.9]) cylinder(scene, 0.05, 3, MAT.black, 16.4, 0.05, z).rotation.z = Math.PI / 2;
+  addCollider(16.4, -18, 3, 0.4);
+
+  for (const [x, z] of [[14, -22], [15.6, -22.6], [13, -16], [18, -20], [16, -15]]) crate(x, z);
+
+  table(19.8, -12.9, 1.4, 0.8);
+  box(scene, 0.9, 0.7, 0.45, MAT.darkSteel, 19.8, 1.15, -12.75);
+  const screen = plane(scene, 0.74, 0.54, screenMaterial('#66ff99', ['VEIL-7 ARCHIVE', 'INSERT MEDIA', '', '> _']),
+    19.8, 1.17, -12.981, Math.PI);
+  box(scene, 0.6, 0.03, 0.22, MAT.black, 19.8, 0.815, -13.15);
+  makeInteractable(screen, { type: 'terminal' });
+
+  ceilingLamp(16, -18, 0xcfe4ff);
+  roomLight(16, -18, 0xb8d4ff, 1.3, 15);
+  const ledSpill = new THREE.PointLight(0x40ff80, 0.35, 5, 2);
+  ledSpill.position.set(13, 1.5, -19.2);
+  scene.add(ledSpill);
+}
+
+function buildAnomalyChamber() {
+  // A doorway that opens onto brickwork
+  box(scene, 0.12, 2.4, 1.3, MAT.brick, 21.76, 1.2, -32);
+  for (const z of [-32.75, -31.25]) box(scene, 0.2, 2.5, 0.14, MAT.darkSteel, 21.72, 1.25, z);
+  box(scene, 0.2, 0.14, 1.64, MAT.darkSteel, 21.72, 2.52, -32);
+  const openLeaf = box(scene, 1.2, 2.4, 0.08, MAT.wood, 21.2, 1.2, -32.9);
+  openLeaf.rotation.y = 0.25;
+  addCollider(21.2, -32.9, 1.2, 0.4);
+
+  const faceTexture = canvasTexture(256, 256, (ctx) => {
+    fill(ctx, '#e8e2cc', 0, 0, 256, 256);
+    ctx.fillStyle = '#111';
+    ctx.font = 'bold 24px serif';
+    ctx.textAlign = 'center';
+    for (let n = 1; n <= 12; n++) {
+      const a = n / 12 * Math.PI * 2;
+      ctx.fillText(n, 128 + Math.sin(a) * 100, 136 - Math.cos(a) * 100);
+    }
+  });
+  const clock = group(scene, 12.5, 2.2, -39.78);
+  cylinder(clock, 0.72, 0.08, MAT.brass, 0, 0, 0, 48).rotation.x = Math.PI / 2;
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.66, 48), decal(faceTexture, { emissive: 0x333322 }));
+  face.position.z = 0.045;
+  clock.add(face);
+  const hand = (w, length, z) => {
+    const pivot = group(clock, 0, 0, z);
+    box(pivot, w, length, 0.01, MAT.black, 0, length / 2, 0);
+    return pivot;
+  };
+  world.clock = { position: clock.position.clone(), hour: hand(0.05, 0.34, 0.06), minute: hand(0.03, 0.52, 0.07) };
+  makeInteractable(face, { type: 'clock' });
+
+  chair(scene, 13, Config.CEILING, -32).rotation.x = Math.PI;
+  table(11.2, -35, 0.8, 0.8);
+  cylinder(scene, 0.3, 0.9, MAT.stone, 19, 0.45, -36, 32);
+  addCollider(19, -36, 0.6, 0.6);
+
+  // Sealed door: it looks like part of the wall until the clock stops.
+  const sealed = wall(15, -40, 19, -40, MAT.concrete);
+  const door = group(scene, 17, 0, -39.77);
+  box(door, 2.2, 2.7, 0.08, MAT.darkSteel, 0, 1.35, 0);
+  box(door, 0.04, 2.6, 0.02, MAT.black, 0, 1.35, 0.05);
+  for (const x of [-0.7, 0, 0.7]) box(door, 0.22, 0.12, 0.04, glow(0x9a6cff, 1.4), x, 2.95, 0.02);
+  door.visible = false;
+  world.finalDoor = { group: door, sealed };
+
+  chair(scene, 17, 0, -43.4);
+  table(17, -42.4, 0.9, 0.6);
+  const book = group(scene, 17, 0.83, -42.4);
+  box(book, 0.42, 0.05, 0.3, MAT.leather, 0, 0, 0);
+  box(book, 0.38, 0.02, 0.27, MAT.paper, 0, 0.035, 0);
+  makeInteractable(book, { type: 'finallog' });
+  const single = new THREE.PointLight(0xfff0d0, 1.2, 6, 1.5);
+  single.position.set(17, 2.6, -42);
+  scene.add(single);
+
+  roomLight(16, -34, 0xb49ad8, 1.1, 15);
+}
+
+function drawPhoto(t) {
+  const { ctx, texture } = world.photo;
+  fill(ctx, '#d8d0b0', 0, 0, 256, 256);
+  ctx.globalAlpha = t;
+  fill(ctx, '#6b604c', 0, 0, 256, 256);
+  ctx.fillStyle = '#b9ab8c';
+  ctx.beginPath();
+  ctx.ellipse(128, 105, 45, 58, 0, 0, Math.PI * 2);
+  ctx.fill();
+  fill(ctx, '#3f4430', 62, 165, 132, 60);
+  fill(ctx, '#3f4430', 76, 52, 104, 22);
+  fill(ctx, '#2e2920', 103, 98, 16, 6);
+  fill(ctx, '#2e2920', 137, 98, 16, 6);
+  fill(ctx, '#2e2920', 112, 135, 32, 5);
+  ctx.fillStyle = '#f0e6c8';
+  ctx.font = '18px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('R. KOVACS  1981', 128, 244);
+  ctx.globalAlpha = 1;
+  texture.needsUpdate = true;
+}
+
+function buildArchive() {
+  for (let i = 0; i < 4; i++) {
+    const z = -13.6 - i * 1.1;
+    box(scene, 0.7, 1.5, 1.0, MAT.olive, -20.4, 0.75, z);
+    for (const y of [0.3, 0.75, 1.2]) {
+      box(scene, 0.02, 0.4, 0.9, MAT.darkSteel, -20.04, y, z);
+      box(scene, 0.04, 0.04, 0.25, MAT.steel, -20.01, y, z);
+    }
+    addCollider(-20.4, z, 0.7, 1.0);
+  }
+  table(-15, -21, 2.4, 1.2);
+  table(-16, -17, 0.9, 0.7);
+  for (const [x, z, r] of [[-14.9, -21.3, 0.3], [-15.1, -20.7, -0.2]]) {
+    box(scene, 0.3, 0.006, 0.4, MAT.paper, x, 0.803, z).rotation.y = r;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.encoding = THREE.sRGBEncoding;
+  world.photo = { ctx: canvas.getContext('2d'), texture };
+  drawPhoto(0);
+  box(scene, 2.8, 2.0, 0.05, MAT.black, -19.5, 1.8, -23.76);
+  plane(scene, 2.6, 1.8, standard({ color: 0x222222, emissive: 0xffffff, emissiveMap: texture,
+    emissiveIntensity: 0.55 }), -19.5, 1.8, -23.72);
+
+  box(scene, 0.45, 0.25, 0.6, MAT.darkSteel, -19.5, 1.0, -20);
+  cylinder(scene, 0.08, 0.2, MAT.steel, -19.5, 1.0, -20.38).rotation.x = Math.PI / 2;
+  cylinder(scene, 0.05, 0.88, MAT.darkSteel, -19.5, 0.44, -20);
+  addCollider(-19.5, -20, 0.5, 0.7);
+  const beam = new THREE.SpotLight(0xfff4d8, 1.0, 9, 0.38, 0.3, 1);
+  beam.position.set(-19.5, 1.0, -20.4);
+  beam.target.position.set(-19.5, 1.8, -23.7);
+  scene.add(beam, beam.target);
+
+  ceilingLamp(-16, -18, 0xffdfaa);
+  roomLight(-16, -18, 0xffc580, 1.1, 14);
+}
+
+function buildObservationDeck() {
+  for (const y of [0.45, 3.05]) box(scene, 12, 0.9, 0.3, MAT.darkSteel, -16, y, -39);
+  for (let x = -22; x <= -10; x += 3) box(scene, 0.16, 1.8, 0.3, MAT.darkSteel, x, 1.75, -39);
+  plane(scene, 12, 1.7, standard({ color: 0x6080a0, transparent: true, opacity: 0.07, roughness: 0.1 }),
+    -16, 1.75, -39);
+  addCollider(-16, -39, 12, 0.3);
+
+  const geometries = [new THREE.IcosahedronGeometry(0.7, 0), new THREE.TorusGeometry(0.6, 0.2, 12, 32),
+    new THREE.BoxGeometry(0.9, 0.9, 0.9)];
+  const voidMaterial = standard({ color: 0x8a8a92, emissive: 0x20222a, roughness: 0.85, fog: false });
+  for (let i = 0; i < 16; i++) {
+    const mesh = new THREE.Mesh(geometries[i % 3], voidMaterial);
+    mesh.position.set(-24 + Math.random() * 16, -1 + Math.random() * 6, -42 - Math.random() * 10);
+    scene.add(mesh);
+    world.voidShapes.push({ mesh, baseY: mesh.position.y, drift: (Math.random() - 0.5) * 0.25,
+      phase: Math.random() * 6.28, spin: (Math.random() - 0.5) * 0.4 });
+  }
+  const voidLight = new THREE.DirectionalLight(0x6070a0, 0.35);
+  voidLight.position.set(-6, 8, -40);
+  voidLight.target.position.set(-16, 0, -48);
+  scene.add(voidLight, voidLight.target);
+
+  const symbol = group(scene, -20, 1.8, -29.22);
+  const light = new THREE.MeshBasicMaterial({ color: 0x9ad8ff });
+  symbol.add(new THREE.Mesh(new THREE.TorusGeometry(0.7, 0.04, 8, 48), light));
+  const slash = new THREE.Mesh(new THREE.BoxGeometry(0.07, 1.8, 0.02), light);
+  slash.rotation.z = -Math.PI / 4;
+  symbol.add(slash);
+  symbol.visible = false;
+  world.mirrorSymbol = symbol;
+
+  roomLight(-16, -33, 0x5a74b8, 0.8, 13);
+}
+
+// ===========================================================================
+// ITEM MODELS
+// ===========================================================================
+const ITEM_MODELS = {
+  radio(g) {
+    box(g, 0.3, 0.18, 0.12, MAT.olive, 0, 0, 0);
+    box(g, 0.14, 0.11, 0.01, MAT.black, -0.06, 0, 0.065);
+    for (const y of [-0.03, 0.04]) cylinder(g, 0.025, 0.03, MAT.steel, 0.08, y, 0.07).rotation.x = Math.PI / 2;
+    cylinder(g, 0.006, 0.3, MAT.steel, 0.11, 0.23, 0);
+  },
+  dogtags(g) {
+    for (const x of [-0.04, 0.05]) box(g, 0.08, 0.008, 0.13, MAT.steel, x, x * 0.1, 0).rotation.y = x * 4;
+    const chain = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.006, 6, 32), MAT.steel);
+    chain.rotation.x = Math.PI / 2;
+    chain.position.z = -0.14;
+    g.add(chain);
+  },
+  keycard(g, item) {
+    box(g, 0.22, 0.012, 0.14, MAT.white, 0, 0, 0);
+    box(g, 0.222, 0.014, 0.035, paint(item.stripe), 0, 0, -0.03);
+    for (let i = 0; i < item.level; i++) box(g, 0.025, 0.016, 0.025, MAT.black, -0.07 + i * 0.04, 0, 0.035);
+  },
+  logbook(g) {
+    box(g, 0.24, 0.05, 0.32, MAT.leather, 0, 0, 0);
+    box(g, 0.23, 0.036, 0.3, MAT.paper, 0.012, 0, 0);
+    box(g, 0.14, 0.004, 0.07, MAT.brass, 0, 0.028, -0.05);
+  },
+  compass(g) {
+    cylinder(g, 0.09, 0.04, MAT.brass, 0, 0, 0);
+    cylinder(g, 0.075, 0.042, MAT.white, 0, 0.002, 0);
+    box(g, 0.012, 0.006, 0.065, MAT.red, 0, 0.026, -0.03);
+    box(g, 0.012, 0.006, 0.065, MAT.black, 0, 0.026, 0.035);
+  },
+  mirror(g) {
+    box(g, 0.18, 0.015, 0.14, MAT.olive, 0, 0, 0);
+    box(g, 0.16, 0.004, 0.12, paint(0xe8f4ff, 0.05, 0.9), 0, 0.01, 0);
+    box(g, 0.05, 0.015, 0.1, MAT.olive, 0, 0, 0.11);
+  },
+  coin(g) {
+    const coin = cylinder(g, 0.1, 0.015, paint(0xe8d488, 0.15, 0.8), 0, 0, 0, 40);
+    coin.rotation.x = Math.PI / 2;
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.01, 8, 40), MAT.brass);
+    g.add(rim);
+  },
+  patch(g) { patchHalf(g, -1); },
+  anomaly_patch(g) { patchHalf(g, 1); },
+  ration(g) {
+    cylinder(g, 0.09, 0.18, MAT.steel, 0, 0, 0);
+    cylinder(g, 0.092, 0.1, MAT.olive, 0, 0, 0);
+    cylinder(g, 0.094, 0.012, MAT.brass, 0, 0.09, 0);
+  },
+  powercell(g) {
+    box(g, 0.14, 0.24, 0.09, MAT.darkSteel, 0, 0, 0);
+    box(g, 0.145, 0.05, 0.095, glow(0x30a0ff, 0.9), 0, 0.03, 0);
+    for (const x of [-0.035, 0.035]) cylinder(g, 0.015, 0.03, MAT.brass, x, 0.135, 0);
+  },
+  photo(g) {
+    box(g, 0.22, 0.006, 0.28, MAT.white, 0, 0, 0);
+    box(g, 0.19, 0.008, 0.22, MAT.paper, 0, 0, -0.012);
+  },
+  disk(g) {
+    box(g, 0.22, 0.012, 0.22, MAT.black, 0, 0, 0);
+    box(g, 0.18, 0.014, 0.07, MAT.paper, 0, 0, -0.06);
+    cylinder(g, 0.028, 0.015, MAT.steel, 0, 0, 0.025);
+    box(g, 0.025, 0.015, 0.05, MAT.cloth, 0, 0, 0.08);
+  },
+};
+
+function patchHalf(g, side) {
+  const half = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.11, 0.11, 0.012, 24, 1, false, side < 0 ? Math.PI : 0, Math.PI), MAT.cloth);
+  g.add(half);
+  box(g, 0.012, 0.016, 0.18, MAT.brass, side * 0.012, 0, 0);
+  box(g, 0.06, 0.018, 0.025, MAT.red, side * 0.045, 0, -0.02);
+}
+
+function createItemModel(item) {
+  const model = new THREE.Group();
+  (ITEM_MODELS[item.id] || ITEM_MODELS.keycard)(model, item);
+  return model;
+}
+
+function createHalo() {
+  const map = canvasTexture(64, 64, (ctx) => {
+    const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 32);
+    g.addColorStop(0, 'rgba(255,226,140,0.9)');
+    g.addColorStop(1, 'rgba(255,226,140,0)');
+    fill(ctx, g, 0, 0, 64, 64);
+  });
+  return new THREE.SpriteMaterial({ map, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
+}
+
+function buildItems() {
+  const haloMaterial = createHalo();
+  const hitGeometry = new THREE.SphereGeometry(0.22, 8, 6);
+  const hitMaterial = new THREE.MeshBasicMaterial({ visible: false });
+  for (const item of ITEMS) {
+    const root = group(scene, ...item.pos);
+    const model = createItemModel(item);
+    const halo = new THREE.Sprite(haloMaterial.clone());
+    halo.scale.setScalar(0.55);
+    root.add(model, halo, new THREE.Mesh(hitGeometry, hitMaterial));
+    makeInteractable(root, { type: 'pickup', id: item.id });
+    world.items[item.id] = { root, model, halo, baseY: item.pos[1], hovering: !!item.hovering };
+  }
+}
+
+function buildScene() {
+  if (scene) disposeScene();
+  world = emptyWorld();
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x020308);
+  scene.fog = new THREE.FogExp2(0x07080c, Config.FOG_DENSITY_NORMAL);
+  scene.add(new THREE.HemisphereLight(0x8090a0, 0x302820, 0.22));
+  scene.add(camera);
+  MAT = createMaterials();
+  buildShell();
+  buildEntry();
+  buildOps();
+  buildServerRoom();
+  buildAnomalyChamber();
+  buildArchive();
+  buildObservationDeck();
+  buildItems();
+  refreshShadows();
+}
+
+function disposeScene() {
+  scene.traverse(object => {
+    if (object === camera || object.parent === camera) return;
+    if (object.geometry) object.geometry.dispose();
+    if (object.material) {
+      if (object.material.map) object.material.map.dispose();
+      object.material.dispose();
+    }
+    if (object.shadow && object.shadow.map) object.shadow.map.dispose();
+  });
+}
+
+// The level is static, so shadow maps are only redrawn when something changes.
+function refreshShadows() {
+  renderer.shadowMap.needsUpdate = true;
+}
+
+// ===========================================================================
+// AUDIO (Web Audio synthesis only)
+// ===========================================================================
+const DRONES = { entry: [55, 57], ops: [48, 51], server: [40, 43], anomaly: [33, 36.5], archive: [52, 55], obs: [45, 47] };
+
+function initAudio() {
+  const audio = GameState.audio;
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+  if (audio.ctx) { audio.ctx.resume(); return; }
+  try {
+    audio.ctx = new AudioContextClass();
+    audio.masterGain = audio.ctx.createGain();
+    audio.masterGain.gain.value = 0.5;
+    audio.masterGain.connect(audio.ctx.destination);
+    for (const room in DRONES) audio.drones[room] = createDrone(DRONES[room]);
+  } catch (error) {
+    console.warn('Audio unavailable:', error);
+    audio.ctx = null;
+  }
+}
+
+function createDrone(frequencies) {
+  const { ctx, masterGain } = GameState.audio;
+  const gain = ctx.createGain();
+  gain.gain.value = 0;
+  gain.connect(masterGain);
+  ['sine', 'triangle'].forEach((type, i) => {
+    const oscillator = ctx.createOscillator();
+    oscillator.type = type;
+    oscillator.frequency.value = frequencies[i];
+    oscillator.connect(gain);
+    oscillator.start();
+  });
+  return gain;
+}
+
+function setDrone(room) {
+  const audio = GameState.audio;
+  if (!audio.ctx || audio.activeDrone === room) return;
+  const now = audio.ctx.currentTime;
+  for (const id in audio.drones) {
+    const param = audio.drones[id].gain;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(param.value, now);
+    param.linearRampToValueAtTime(id === room ? 0.12 : 0, now + 2);
+  }
+  audio.activeDrone = room;
+}
+
+function tone(frequency, duration, type, volume, delay) {
+  const { ctx, masterGain } = GameState.audio;
+  if (!ctx) return;
+  const start = ctx.currentTime + (delay || 0);
+  const oscillator = ctx.createOscillator();
+  const gain = ctx.createGain();
+  oscillator.type = type;
+  oscillator.frequency.value = frequency;
+  gain.gain.setValueAtTime(volume, start);
+  gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+  oscillator.connect(gain);
+  gain.connect(masterGain);
+  oscillator.start(start);
+  oscillator.stop(start + duration + 0.02);
+}
+
+const playClick = () => tone(200, 0.05, 'sine', 0.18);
+const playPickup = () => [349, 440, 523].forEach((f, i) => tone(f, 0.14, 'sine', 0.18, i * 0.08));
+const playDiscovery = () => [660, 880].forEach((f, i) => tone(f, 0.22, 'triangle', 0.15, i * 0.12));
+
+function playFootstep(metal) {
+  const { ctx, masterGain } = GameState.audio;
+  if (!ctx) return;
+  const length = 800;
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 3);
+  const source = ctx.createBufferSource();
+  const filter = ctx.createBiquadFilter();
+  const gain = ctx.createGain();
+  source.buffer = buffer;
+  filter.type = 'bandpass';
+  filter.frequency.value = metal ? 2200 : 900;
+  gain.gain.value = metal ? 0.14 : 0.1;
+  source.connect(filter);
+  filter.connect(gain);
+  gain.connect(masterGain);
+  source.start();
+}
+
+function playMorse() {
+  const code = { S: '...', O: '---', M: '--', E: '.', T: '-', H: '....', I: '..', N: '-.', G: '--.' };
+  let at = 0;
+  for (const letter of 'SOMETHING') {
+    for (const symbol of code[letter]) {
+      const duration = symbol === '.' ? 0.1 : 0.3;
+      tone(620, duration, 'square', 0.05, at);
+      at += duration + 0.1;
+    }
+    at += 0.2;
+  }
+}
+
+// ===========================================================================
+// HUD, CODEX, INVENTORY, READING
+// ===========================================================================
+const timers = {};
+function after(name, ms, fn) {
+  clearTimeout(timers[name]);
+  timers[name] = setTimeout(fn, ms);
+}
+
+function notify(text) {
+  const note = document.createElement('div');
+  note.className = 'notif';
+  note.textContent = text;
+  $('notify').appendChild(note);
+  setTimeout(() => note.remove(), 3200);
+}
+
+function hudMessage(text, ms) {
+  const el = $('hudMsg');
+  el.textContent = text;
+  el.style.opacity = '1';
+  after('hud', ms || 2200, () => { el.style.opacity = '0'; });
+}
+
+function showRoomName(room) {
+  const el = $('roomName');
+  el.textContent = ROOMS.find(r => r.id === room).name;
+  el.style.opacity = '1';
+  after('room', 3000, () => { el.style.opacity = '0'; });
+}
+
+function discover(id) {
+  if (GameState.discovered.has(id)) return;
+  GameState.discovered.add(id);
+  GameState.codex.push({ id, typed: false });
+  notify('CODEX UPDATED');
+  playDiscovery();
+  updateCounter();
+}
+
+function updateCounter() {
+  $('codexCounter').textContent = `ENTRIES: ${GameState.discovered.size} / ${CODEX.length}`;
+}
+
+let typingTimers = [];
+function typewrite(element, text) {
+  let length = 0;
+  const timer = setInterval(() => {
+    element.textContent = text.slice(0, ++length);
+    if (length >= text.length) clearInterval(timer);
+  }, 14);
+  typingTimers.push(timer);
+}
+
+function renderCodex() {
+  typingTimers.forEach(clearInterval);
+  typingTimers = [];
+  const list = $('codexList');
+  list.textContent = '';
+  for (const entry of CODEX) {
+    const record = GameState.codex.find(r => r.id === entry.id);
+    const card = document.createElement('div');
+    const title = document.createElement('div');
+    const body = document.createElement('div');
+    card.className = record ? 'codex-card' : 'codex-card locked';
+    title.className = 'ch';
+    body.className = 'ct';
+    title.textContent = `${entry.icon} ${record ? entry.title : '???'}`;
+    if (!record) body.textContent = 'CLASSIFIED — not yet observed.';
+    else if (record.typed) body.textContent = entry.text;
+    else { typewrite(body, entry.text); record.typed = true; }
+    card.append(title, body);
+    list.appendChild(card);
+  }
+}
+
+const Examine = { renderer: null, scene: null, camera: null, model: null };
+function setupExamine() {
+  Examine.renderer = new THREE.WebGLRenderer({ canvas: $('examineCanvas'), antialias: true, alpha: true });
+  Examine.renderer.setSize(200, 200);
+  Examine.renderer.outputEncoding = THREE.sRGBEncoding;
+  Examine.scene = new THREE.Scene();
+  Examine.camera = new THREE.PerspectiveCamera(40, 1, 0.1, 10);
+  Examine.camera.position.set(0, 0.55, 1.5);
+  Examine.camera.lookAt(0, 0, 0);
+  const key = new THREE.DirectionalLight(0xffffff, 1.1);
+  key.position.set(2, 3, 4);
+  Examine.scene.add(key, new THREE.HemisphereLight(0xffffff, 0x333333, 0.8));
+}
+
+function clearExamine() {
+  if (Examine.model) Examine.scene.remove(Examine.model);
+  Examine.model = null;
+  Examine.renderer.clear();
+}
+
+function examine(id) {
+  const item = itemById(id);
+  GameState.player.heldId = id;
+  updateHeldItem();
+  playClick();
+  clearExamine();
+  const model = createItemModel(item);
+  const bounds = new THREE.Box3().setFromObject(model);
+  const size = bounds.getSize(new THREE.Vector3());
+  model.position.sub(bounds.getCenter(new THREE.Vector3()));
+  Examine.model = new THREE.Group();
+  Examine.model.add(model);
+  Examine.model.scale.setScalar(0.85 / Math.max(size.x, size.y, size.z));
+  Examine.scene.add(Examine.model);
+  $('invName').textContent = item.name;
+  const linked = LINKS[id] && GameState.inventory.includes(LINKS[id]);
+  $('invDesc').textContent = item.desc + (linked ? '  ◈ This connects with another item you carry.' : '');
+}
+
+function renderInventory() {
+  const grid = $('invGrid');
+  grid.textContent = '';
+  for (let i = 0; i < 16; i++) {
+    const slot = document.createElement('div');
+    slot.className = 'inv-slot';
+    const id = GameState.inventory[i];
+    if (id) {
+      const item = itemById(id);
+      slot.classList.add('filled');
+      slot.textContent = item.icon;
+      slot.title = `${item.name}: ${item.desc}`;
+      if (LINKS[id] && GameState.inventory.includes(LINKS[id])) {
+        const mark = document.createElement('span');
+        mark.className = 'link';
+        mark.textContent = '◈';
+        slot.appendChild(mark);
+      }
+      slot.onclick = () => examine(id);
     }
     grid.appendChild(slot);
   }
 }
-function examineItem(id){
-  const def=ITEM_DEFS.find(d=>d.id===id);
-  $('invName').textContent=def.name;
-  $('invDesc').textContent=def.desc + (LINKED[id]&&GameState.inventory.includes(LINKED[id])?'  ◈ This connects with another item you carry.':'');
-  playClick();
-  if(examineMesh) examineScene.remove(examineMesh);
-  const src=itemMeshes[id];
-  const geo=src.mesh.geometry.clone();
-  examineMesh=new THREE.Mesh(geo, src.mesh.material.clone());
-  examineMesh.scale.setScalar(3.5);
-  examineScene.add(examineMesh);
+
+function openReader(title, pages, onClose) {
+  Reader.pages = pages;
+  Reader.onClose = onClose;
+  Reader.page = 0;
+  $('readTitle').textContent = title;
+  showPage(0);
+  enterOverlay('READING', 'readPopup');
+}
+const Reader = { pages: [], page: 0, onClose: null };
+
+function showPage(step) {
+  Reader.page = Math.max(0, Math.min(Reader.pages.length - 1, Reader.page + step));
+  $('readBody').textContent = Reader.pages[Reader.page];
+  const single = Reader.pages.length === 1;
+  $('readPage').textContent = single ? '' : `${Reader.page + 1} / ${Reader.pages.length}`;
+  $('readPrev').style.visibility = $('readNext').style.visibility = single ? 'hidden' : 'visible';
 }
 
-// ===========================================================================
-// PLAYER / PICKUP / DROP
-// ===========================================================================
-function pickup(id){
-  const rec=itemMeshes[id]; if(!rec) return;
-  scene.remove(rec.mesh);
-  interactables=interactables.filter(it=>!(it.type==='pickup'&&it.id===id));
-  GameState.inventory.push(id);
-  GameState.player.heldId=id;
-  playPickupChime();
-  notify('ACQUIRED: '+rec.def.name.toUpperCase());
-  updateHeldItem();
-  // keycard tracking
-  const kc=['keycard1','keycard2','keycard3'].every(k=>GameState.inventory.includes(k));
-  GameState.world.allKeycardsFound=kc;
-  checkSecretsOnPickup();
-}
-function dropItem(){
-  const id=GameState.player.heldId; if(!id) return;
-  const idx=GameState.inventory.indexOf(id); if(idx>=0) GameState.inventory.splice(idx,1);
-  const rec=itemMeshes[id];
-  const p=GameState.player.pos;
-  rec.mesh.position.set(p.x, 0.9, p.z); rec.baseY=0.9;
-  scene.add(rec.mesh);
-  interactables.push({type:'pickup', mesh:rec.mesh, id:id});
-  GameState.player.heldId = GameState.inventory.length? GameState.inventory[GameState.inventory.length-1]:null;
-  notify('DROPPED: '+rec.def.name.toUpperCase());
-  updateHeldItem();
-}
-function updateHeldItem(){
-  const h=$('heldItem'); if(!h) return;
-  const id=GameState.player.heldId;
-  if(id){ const d=ITEM_DEFS.find(x=>x.id===id); h.textContent='HOLDING: '+d.icon+' '+d.name; }
-  else h.textContent='';
-}
-
-// ===========================================================================
-// SECRETS
-// ===========================================================================
-function has(id){ return GameState.inventory.includes(id); }
-function checkSecretsOnPickup(){
-  // kovacs connection
-  if(has('dogtags')&&has('photo')&&!GameState.discovered.has('kovacs_connection')){
-    discover('kovacs_connection'); tone(120,1.4,'sine',0.12);
-  }
-  // unit insignia
-  if(has('patch')&&has('anomaly_patch')&&!GameState.discovered.has('unit_insignia')){
-    discover('unit_insignia');
-  }
-}
-function checkSecretsPerFrame(dt){
-  const p=GameState.player.pos, w=GameState.world;
-  // 1 map_secret: near map(0..2,-22ish), crouching, flashlight on
-  if(!GameState.discovered.has('map_secret')){
-    if(GameState.player.crouching && GameState.player.flashlightOn &&
-       p.x>-0.5 && p.x<2.5 && p.z<-22.5){
-      animObjects.uvText.visible=true;
-      discover('map_secret');
-    }
-  }
-  // 3 clock_stopped: within 3u of clock for 30 cumulative sec
-  if(!w.anomalyDoorOpen){
-    const cl=new THREE.Vector3(16,1.5,-39.7);
-    if(p.distanceTo(cl)<4.5 && w.currentRoom==='anomaly'){
-      w.anomalyClockWatched+=dt;
-      if(Math.floor(w.anomalyClockWatched)%5===0) {}
-      if(w.anomalyClockWatched>=30){
-        w.anomalyDoorOpen=true;
-        animObjects.secretDoor.visible=false; // door opens (slides away)
-        WALKABLE.push({name:'anomaly_secret', minX:15,maxX:19,minZ:-44,maxZ:-40});
-        if(animObjects.clockHand) animObjects.clockHand.stopped=true;
-        discover('clock_stopped');
-        hudMsg('THE FOG CLEARS. A DOOR.',3000);
-      }
-    }
-  }
-  // 5 broken_compass: has compass, ops NE corner
-  if(has('compass') && w.currentRoom==='ops' && p.x>4.5 && p.z>-14 && p.z<-12){
-    if(!w.compassWarned){ w.compassWarned=true; }
-    hudMsg('COMPASS SPINNING',800);
-    if(has('keycard2') && !w.secretPassageOpen){
-      w.secretPassageOpen=true;
-      WALKABLE.push({minX:6,maxX:8.5,minZ:-14,maxZ:-12});
-      discover('broken_compass');
-      hudMsg('A FALSE WALL GIVES WAY',2500);
-    } else if(!GameState.discovered.has('broken_compass') && !has('keycard2')){
-      hudMsg('THE WALL HERE IS HOLLOW. A KEYCARD MIGHT HELP.',1500);
-    }
-  }
-  // final_room: in secret room
-  if(w.anomalyDoorOpen && p.z<-40.5 && p.x>15 && p.x<19){
-    if(!GameState.discovered.has('final_room')){
-      // discovered on reading final logbook (interaction) — but flag presence
-    }
-  }
-}
-
-// ===========================================================================
-// INTERACTION
-// ===========================================================================
-let mirrorHolding=false;
-function doInteract(){
-  const target=findInteractable();
-  if(!target){ return; }
-  playClick();
-  switch(target.type){
-    case 'pickup': pickup(target.id); break;
-    case 'map': hudMsg('A faded map. Crouch with your flashlight to read what is hidden.',2500); break;
-    case 'terminal': openTerminal(); break;
-    case 'clock': hudMsg('The hour hand turns backwards. You should keep watching.',2200); break;
-    case 'projector': useProjector(); break;
-    case 'window': useWindow(); break;
-    case 'finallog': openFinalLog(); break;
-  }
-}
-function openTerminal(){
-  const body=$('termBody');
-  if(!has('disk')){
-    body.innerHTML='<p>SYSTEM ONLINE.</p><p>ERROR: no media inserted.</p><p>INSERT: ENCRYPTED DISK (PERSONNEL)</p>';
-  } else if(!has('powercell')){
-    body.innerHTML='<p>DISK DETECTED.</p><p>ERROR: insufficient power to decrypt.</p><p>REQUIRES: POWER CELL</p>';
-  } else {
-    body.innerHTML='<p>DISK DETECTED. POWER NOMINAL. DECRYPTING&hellip;</p>'+
-      '<p>NAME: KOVACS, ROLAND (SGT)</p>'+
-      '<p>NAME: <span class="blink">[OPERATOR — YOU]</span></p>'+
-      '<p>STATUS: <b>UNKNOWN</b></p><p>LOCATION: <b>HERE</b></p>'+
-      '<p>FILE LAST MODIFIED: <b>TODAY</b></p>';
+function openTerminal() {
+  const has = id => GameState.inventory.includes(id);
+  let lines;
+  if (!has('disk')) lines = ['SYSTEM ONLINE.', 'ERROR: no media inserted.', 'INSERT: ENCRYPTED DISK (PERSONNEL)'];
+  else if (!has('powercell')) lines = ['DISK DETECTED.', 'ERROR: insufficient power to decrypt.', 'REQUIRES: POWER CELL'];
+  else {
+    lines = ['DISK DETECTED. POWER NOMINAL. DECRYPTING…', 'NAME: KOVACS, ROLAND (SGT)', 'NAME: [OPERATOR — YOU]',
+      'STATUS: UNKNOWN', 'LOCATION: HERE', 'FILE LAST MODIFIED: TODAY'];
     discover('terminal_unknown');
   }
-  releasePointer(); GameState.phase='READING'; show('termPopup');
-}
-function useProjector(){
-  if(!has('photo')){ hudMsg('The projector needs a photograph.',1800); return; }
-  hudMsg('Hold the blank photo in the projector beam. It is developing&hellip;',2500);
-  // developing handled in update (proximity)
-}
-function useWindow(){
-  if(!has('mirror')){ hudMsg('The window reflects nothing useful without a mirror.',2000); return; }
-  mirrorHolding=true;
-  hudMsg('You angle the signal mirror toward the void. Hold steady&hellip;',2200);
-}
-function openFinalLog(){
-  $('readTitle').textContent='LOGBOOK — FINAL ENTRY';
-  $('readBody').textContent=FINAL_LOGBOOK;
-  $('readPage').textContent=''; $('readPrev').style.visibility='hidden'; $('readNext').style.visibility='hidden';
-  releasePointer(); GameState.phase='READING'; show('readPopup');
-  if(!GameState.discovered.has('final_room')) discover('final_room');
-  // schedule WIN after they close
-  $('readClose')._final=true;
-}
-function openLogbook(){
-  $('readTitle').textContent='FIELD LOGBOOK';
-  $('readPrev').style.visibility='visible'; $('readNext').style.visibility='visible';
-  $('readClose')._final=false;
-  showLogPage();
-  releasePointer(); GameState.phase='READING'; show('readPopup');
-}
-function showLogPage(){
-  const pg=GameState.world.logbookPage;
-  $('readBody').textContent=LOGBOOK_PAGES[pg];
-  $('readPage').textContent=(pg+1)+' / '+LOGBOOK_PAGES.length;
-}
-
-function findInteractable(){
-  raycaster.setFromCamera({x:0,y:0}, camera);
-  let best=null, bestDist=Config.INTERACT_RANGE;
-  const camPos=camera.position;
-  for(const it of interactables){
-    if(it.type==='window'){
-      if(GameState.player.pos.distanceTo(it.wpos)<3.2) { best=it; break; }
-      continue;
-    }
-    if(it.type==='clock'){
-      if(GameState.player.pos.distanceTo(it.wpos)<4.0){ if(!best){best=it;} }
-      continue;
-    }
-    if(!it.mesh) continue;
-    const d=camPos.distanceTo(it.mesh.position);
-    if(d<bestDist){
-      const hits=raycaster.intersectObject(it.mesh,false);
-      if(hits.length){ best=it; bestDist=hits[0].distance; }
-      else if(d<1.6){ best=it; bestDist=d; }
-    }
+  $('termBody').textContent = '';
+  for (const line of lines) {
+    const p = document.createElement('p');
+    p.textContent = line;
+    $('termBody').appendChild(p);
   }
-  return best;
+  enterOverlay('READING', 'termPopup');
 }
 
 // ===========================================================================
-// INPUT
+// ITEMS AND INTERACTION
 // ===========================================================================
-function initInput(){
-  document.addEventListener('keydown', e=>{
-    InputState.keys[e.code]=true;
-    handleKeyDown(e);
-  });
-  document.addEventListener('keyup', e=>{ InputState.keys[e.code]=false; });
-  document.addEventListener('mousemove', e=>{
-    if(InputState.locked){ InputState.mouseDX+=e.movementX; InputState.mouseDY+=e.movementY; }
-  });
-  document.addEventListener('pointerlockchange', ()=>{
-    InputState.locked = (document.pointerLockElement===renderer.domElement);
-    if(!InputState.locked && GameState.phase==='PLAYING'){ pauseGame(); }
-  });
-  $('gameCanvas').addEventListener('click', ()=>{
-    if(GameState.phase==='PLAYING' && !InputState.locked) requestPointer();
-  });
-}
-function requestPointer(){ try{ renderer.domElement.requestPointerLock(); }catch(e){} }
-function releasePointer(){ try{ document.exitPointerLock(); }catch(e){} }
+const hasAll = ids => ids.every(id => GameState.inventory.includes(id));
+const KEYCARDS = ['keycard1', 'keycard2', 'keycard3'];
 
-function handleKeyDown(e){
-  const phase=GameState.phase;
-  if(phase==='PLAYING'){
-    switch(e.code){
-      case 'KeyE': doInteract(); break;
-      case 'Tab': e.preventDefault(); openInventory(); break;
-      case 'KeyC': openCodex(); break;
-      case 'KeyF': toggleFlashlight(); break;
-      case 'KeyG': dropItem(); break;
-      case 'Escape': pauseGame(); break;
-      case 'KeyR':
-        // read logbook if held
-        if(GameState.player.heldId==='logbook') openLogbook();
-        break;
-    }
-  } else if(phase==='INVENTORY'){
-    if(e.code==='Tab'||e.code==='Escape'){ e.preventDefault(); closeOverlay(); }
-  } else if(phase==='CODEX'){
-    if(e.code==='KeyC'||e.code==='Escape') closeOverlay();
-  } else if(phase==='PAUSED'){
-    if(e.code==='Escape') resumeGame();
-  } else if(phase==='READING'){
-    if(e.code==='Escape') closeReading();
+function updateHeldItem() {
+  const id = GameState.player.heldId;
+  $('heldItem').textContent = id ? `HOLDING: ${itemById(id).icon} ${itemById(id).name}` : '';
+}
+
+function pickup(id) {
+  const { root } = world.items[id];
+  scene.remove(root);
+  removeInteractable(root);
+  GameState.inventory.push(id);
+  GameState.player.heldId = id;
+  playPickup();
+  notify('ACQUIRED: ' + itemById(id).name.toUpperCase());
+  updateHeldItem();
+  refreshShadows();
+  if (hasAll(['dogtags', 'photo'])) {
+    discover('kovacs_connection');
+    tone(120, 1.4, 'sine', 0.12);
   }
+  if (hasAll(['patch', 'anomaly_patch'])) discover('unit_insignia');
 }
 
-function toggleFlashlight(){
-  GameState.player.flashlightOn=!GameState.player.flashlightOn;
-  flashlight.intensity=GameState.player.flashlightOn?2.2:0;
+function dropHeldItem() {
+  const id = GameState.player.heldId;
+  if (!id) return;
+  const { pos, rot } = GameState.player;
+  const record = world.items[id];
+  let x = pos.x - Math.sin(rot.yaw) * 0.8, z = pos.z - Math.cos(rot.yaw) * 0.8;
+  if (!isFree(x, z)) { x = pos.x; z = pos.z; }
+  record.root.position.set(x, 0.15, z);
+  record.baseY = 0.15;
+  scene.add(record.root);
+  makeInteractable(record.root, { type: 'pickup', id });
+  GameState.inventory.splice(GameState.inventory.indexOf(id), 1);
+  GameState.player.heldId = GameState.inventory[GameState.inventory.length - 1] || null;
+  notify('DROPPED: ' + itemById(id).name.toUpperCase());
+  updateHeldItem();
+  refreshShadows();
+}
+
+// The nearest surface under the crosshair wins, so nothing can be used through a wall.
+const SCREEN_CENTER = new THREE.Vector2(0, 0);
+function findTarget() {
+  raycaster.setFromCamera(SCREEN_CENTER, camera);
+  raycaster.far = Config.INTERACT_RANGE;
+  const hit = raycaster.intersectObjects(world.interactables.concat(world.blockers), true)[0];
+  if (!hit) return null;
+  for (let object = hit.object; object; object = object.parent) {
+    if (object.userData.interact) return object.userData.interact;
+  }
+  return null;
+}
+
+const PROMPTS = {
+  map: '[E] EXAMINE MAP', terminal: '[E] USE TERMINAL', clock: '[E] OBSERVE CLOCK',
+  door: '[E] OPEN DOOR', finallog: '[E] READ FINAL ENTRY',
+};
+
+function interact() {
+  const target = findTarget();
+  if (!target) return;
   playClick();
+  if (target.type === 'pickup') pickup(target.id);
+  if (target.type === 'map') hudMessage('Something is written beside the map. Crouch and use your flashlight.', 2800);
+  if (target.type === 'terminal') openTerminal();
+  if (target.type === 'clock') hudMessage('The hands turn backwards. Keep watching.');
+  if (target.type === 'door') openFinalDoor();
+  if (target.type === 'finallog') {
+    discover('final_room');
+    openReader('LOGBOOK — FINAL ENTRY', [FINAL_ENTRY], winGame);
+  }
+}
+
+function openFinalDoor() {
+  if (!hasAll(KEYCARDS)) {
+    hudMessage('Three card slots. You need all three keycards.', 2500);
+    return;
+  }
+  const { group: door, sealed } = world.finalDoor;
+  GameState.world.finalDoorOpen = true;
+  scene.remove(sealed.mesh, door);
+  world.blockers.splice(world.blockers.indexOf(sealed.mesh), 1);
+  removeCollider(sealed.collider);
+  removeInteractable(door);
+  tone(90, 1.5, 'sawtooth', 0.1);
+  refreshShadows();
+}
+
+function updatePrompt() {
+  const target = findTarget();
+  $('chDot').setAttribute('fill', target ? '#d4a820' : '#ffffff');
+  let text = '';
+  if (target) text = target.type === 'pickup' ? `[E] PICK UP — ${itemById(target.id).name}` : PROMPTS[target.type];
+  $('prompt').textContent = text;
+  $('prompt').style.opacity = text ? '1' : '0';
+}
+
+// ===========================================================================
+// SIMULATION
+// ===========================================================================
+function isFree(x, z) {
+  const r = Config.PLAYER_RADIUS;
+  return !world.colliders.some(c => x + r > c.minX && x - r < c.maxX && z + r > c.minZ && z - r < c.maxZ);
+}
+
+function roomAt(x, z) {
+  return ROOMS.find(r => x >= r.x[0] && x <= r.x[1] && z >= r.z[0] && z <= r.z[1]);
+}
+
+const viewDirection = new THREE.Vector3();
+const toTarget = new THREE.Vector3();
+function isLookingAt(point, cosine) {
+  camera.getWorldDirection(viewDirection);
+  return viewDirection.dot(toTarget.copy(point).sub(camera.position).normalize()) > cosine;
+}
+
+function updatePlayer(dt) {
+  const player = GameState.player, state = GameState.world, keys = InputState.keys;
+  player.rot.yaw -= InputState.lookX * Config.LOOK_SENSITIVITY;
+  player.rot.pitch = THREE.MathUtils.clamp(player.rot.pitch - InputState.lookY * Config.LOOK_SENSITIVITY, -1.4, 1.4);
+  InputState.lookX = InputState.lookY = 0;
+
+  player.crouching = !!(keys.ShiftLeft || keys.ShiftRight);
+  const forward = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+  const strafe = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  const moving = forward !== 0 || strafe !== 0;
+  if (moving) {
+    const step = (player.crouching ? Config.CROUCH_SPEED : Config.PLAYER_SPEED) * dt / Math.hypot(forward, strafe);
+    const sin = Math.sin(player.rot.yaw), cos = Math.cos(player.rot.yaw);
+    const x = player.pos.x + (cos * strafe - sin * forward) * step;
+    const z = player.pos.z - (sin * strafe + cos * forward) * step;
+    if (isFree(x, player.pos.z)) player.pos.x = x;
+    if (isFree(player.pos.x, z)) player.pos.z = z;
+
+    state.headBob += dt;
+    state.footTimer += dt;
+    if (state.footTimer > (player.crouching ? 0.6 : 0.42)) {
+      state.footTimer = 0;
+      playFootstep(['server', 'obs'].includes(state.room));
+    }
+  }
+  const height = player.crouching ? Config.CROUCH_HEIGHT : Config.PLAYER_HEIGHT;
+  player.pos.y += (height - player.pos.y) * Math.min(1, dt * 10);
+  applyCamera(moving ? Math.sin(state.headBob * Config.HEAD_BOB_FREQ * Math.PI * 2) * Config.HEAD_BOB_AMP : 0);
+}
+
+function applyCamera(bob) {
+  const { pos, rot } = GameState.player;
+  camera.position.set(pos.x, pos.y + bob, pos.z);
+  camera.rotation.set(rot.pitch, rot.yaw, 0, 'YXZ');
+  camera.updateMatrixWorld();
+}
+
+function animate(dt, time) {
+  const state = GameState.world;
+  for (const { light, base } of world.flickerLights) {
+    light.intensity = Math.random() < 0.04 ? base * (0.3 + Math.random() * 0.5) : light.intensity + (base - light.intensity) * 0.2;
+  }
+  // The clock runs backwards, slowing to a halt the longer it is watched.
+  const speed = state.clockStopped ? 0 : 1 - state.clockWatched / Config.CLOCK_WATCH_SECONDS;
+  state.clockAngle += dt * speed * 0.6;
+  world.clock.minute.rotation.z = state.clockAngle;
+  world.clock.hour.rotation.z = state.clockAngle / 12;
+
+  for (const shape of world.voidShapes) {
+    const { mesh } = shape;
+    mesh.position.y = shape.baseY + Math.sin(time * 0.4 + shape.phase) * 0.4;
+    mesh.position.x += shape.drift * dt;
+    if (mesh.position.x < -25 || mesh.position.x > -7) shape.drift *= -1;
+    mesh.rotation.x += shape.spin * dt * 0.5;
+    mesh.rotation.y += shape.spin * dt;
+  }
+  for (const id in world.items) {
+    const item = world.items[id];
+    item.halo.material.opacity = 0.3 + 0.2 * Math.sin(time * 3);
+    if (item.hovering) {
+      item.root.position.y = item.baseY + Math.sin(time * 2) * 0.08;
+      item.model.rotation.y += dt;
+    }
+  }
+  let changed = false;
+  const color = new THREE.Color();
+  world.ledTimers.forEach((led, i) => {
+    led.left -= dt;
+    if (led.left > 0) return;
+    led.left = 0.2 + Math.random() * 0.8;
+    led.on = !led.on;
+    world.leds.setColorAt(i, color.setHex(led.color).multiplyScalar(led.on ? 1 : 0.12));
+    changed = true;
+  });
+  if (changed) world.leds.instanceColor.needsUpdate = true;
+}
+
+const PROJECTOR = new THREE.Vector3(-19.5, 1.7, -20);
+const WINDOW_AIM = new THREE.Vector3(-16, 1.75, -39);
+const UV_SPOT = new THREE.Vector3(3.9, 1.5, -24.8);
+
+function updateSecrets(dt) {
+  const state = GameState.world, player = GameState.player;
+  const has = id => GameState.inventory.includes(id);
+
+  if (!GameState.discovered.has('map_secret')) {
+    const revealed = state.room === 'ops' && player.crouching && player.flashlightOn &&
+      player.pos.distanceTo(UV_SPOT) < 5 && isLookingAt(UV_SPOT, 0.9);
+    if (revealed) { world.uvText.visible = true; discover('map_secret'); }
+  }
+
+  if (!state.clockStopped && state.room === 'anomaly' && isLookingAt(world.clock.position, 0.93)) {
+    state.clockWatched += dt;
+    if (state.clockWatched >= Config.CLOCK_WATCH_SECONDS) {
+      state.clockStopped = true;
+      world.finalDoor.group.visible = true;
+      makeInteractable(world.finalDoor.group, { type: 'door' });
+      discover('clock_stopped');
+      hudMessage('THE FOG CLEARS. A DOOR.', 3000);
+      refreshShadows();
+    }
+  }
+
+  const inCorner = state.room === 'ops' && player.pos.x > 4.5 && player.pos.z > -14.5 && player.pos.z < -11.5;
+  if (has('compass') && inCorner && !state.falseWallOpen) {
+    if (has('keycard2')) {
+      state.falseWallOpen = true;
+      scene.remove(world.falseWall.mesh);
+      world.blockers.splice(world.blockers.indexOf(world.falseWall.mesh), 1);
+      removeCollider(world.falseWall.collider);
+      discover('broken_compass');
+      hudMessage('THE COMPASS SPINS. A FALSE WALL GIVES WAY.', 2800);
+      refreshShadows();
+    } else {
+      hudMessage('THE COMPASS SPINS. THE WALL SOUNDS HOLLOW — A LEVEL 2 CARD MIGHT HELP.', 500);
+    }
+  }
+
+  if (has('photo') && state.photoRevealed < 1 && player.pos.distanceTo(PROJECTOR) < 3.5) {
+    state.photoRevealed = Math.min(1, state.photoRevealed + dt / Config.PHOTO_DEVELOP_SECONDS);
+    drawPhoto(state.photoRevealed);
+    if (state.photoRevealed === 1) hudMessage('The image resolves: SGT. R. KOVACS.', 2800);
+  }
+
+  if (!GameState.discovered.has('mirror_symbol')) {
+    const aiming = state.room === 'obs' && player.heldId === 'mirror' && isLookingAt(WINDOW_AIM, 0.85);
+    state.mirrorTimer = aiming ? state.mirrorTimer + dt : 0;
+    if (aiming) hudMessage(`ANGLING THE MIRROR… ${Math.ceil(Config.MIRROR_HOLD_SECONDS - state.mirrorTimer)}`, 300);
+    if (state.mirrorTimer >= Config.MIRROR_HOLD_SECONDS) {
+      world.mirrorSymbol.visible = true;
+      discover('mirror_symbol');
+      hudMessage('SOMETHING APPEARS ON THE WALL BEHIND YOU.', 3000);
+    }
+  }
+
+  if (has('radio')) {
+    GameState.audio.morseIn -= dt;
+    if (GameState.audio.morseIn <= 0) {
+      playMorse();
+      GameState.audio.morseIn = 20 + Math.random() * 20;
+    }
+  }
+}
+
+function update(dt) {
+  const state = GameState.world, { pos } = GameState.player;
+  updatePlayer(dt);
+  const room = roomAt(pos.x, pos.z);
+  if (room && room.id !== state.room) {
+    state.room = room.id;
+    showRoomName(room.id);
+    setDrone(room.id);
+  }
+  let fog = Config.FOG_DENSITY_NORMAL;
+  if (state.room === 'anomaly') fog = state.clockStopped ? Config.FOG_DENSITY_CLEARED : Config.FOG_DENSITY_ANOMALY;
+  scene.fog.density += (fog - scene.fog.density) * Math.min(1, dt * 1.5);
+  updateSecrets(dt);
+  updatePrompt();
+}
+
+function render(dt) {
+  renderer.render(scene, camera);
+  if (GameState.phase === 'INVENTORY' && Examine.model) {
+    Examine.model.rotation.y += dt;
+    Examine.renderer.render(Examine.scene, Examine.camera);
+  }
+}
+
+function gameLoop(timestamp) {
+  try {
+    const dt = Math.min(Math.max(0, (timestamp - lastTime) / 1000), Config.DELTA_CAP);
+    lastTime = timestamp;
+    GameState.time.delta = dt;
+    GameState.time.elapsed += dt;
+    animate(dt, GameState.time.elapsed);
+    if (GameState.phase === 'PLAYING') update(dt);
+    render(dt);
+  } catch (error) {
+    console.error('Loop error:', error);
+  }
+  requestAnimationFrame(gameLoop);
 }
 
 // ===========================================================================
 // STATE TRANSITIONS
 // ===========================================================================
-function openInventory(){
-  if(GameState.player.heldId==='logbook'){ openLogbook(); return; }
-  GameState.phase='INVENTORY'; releasePointer();
-  renderInventory(); show('inventory');
-}
-function openCodex(){ GameState.phase='CODEX'; releasePointer(); renderCodex(); show('codex'); }
-function closeOverlay(){ hide('inventory'); hide('codex'); GameState.phase='PLAYING'; requestPointer(); }
-function closeReading(){
-  hide('termPopup'); hide('readPopup');
-  const final=$('readClose')._final;
-  GameState.phase='PLAYING';
-  if(final){ winGame(); } else { requestPointer(); }
-}
-function pauseGame(){ if(GameState.phase!=='PLAYING') return; GameState.phase='PAUSED'; releasePointer(); show('pause'); hide('controlsBox'); }
-function resumeGame(){ hide('pause'); GameState.phase='PLAYING'; requestPointer(); }
-function quitToMenu(){ hide('pause'); hide('hud'); hide('vignette'); GameState.phase='MENU'; show('menu'); }
+const OVERLAYS = ['menu', 'briefing', 'pause', 'inventory', 'codex', 'termPopup', 'readPopup', 'win'];
 
-function startGame(){
+function showOnly(overlay) {
+  OVERLAYS.forEach(hide);
+  if (overlay) show(overlay);
+}
+
+// Pointer lock can be refused (embedded frames); dragging with the mouse then looks around.
+function requestLook() {
+  const request = renderer.domElement.requestPointerLock && renderer.domElement.requestPointerLock();
+  if (request && request.catch) request.catch(() => {});
+}
+function releaseLook() {
+  InputState.keys = {};
+  if (document.pointerLockElement) document.exitPointerLock();
+}
+
+function enterOverlay(phase, overlay) {
+  GameState.phase = phase;
+  releaseLook();
+  showOnly(overlay);
+}
+
+function resumePlay() {
+  GameState.phase = 'PLAYING';
+  showOnly(null);
+  show('hud');
+  show('vignette');
+  requestLook();
+}
+
+function openBriefing() {
   initAudio();
-  hide('menu'); show('briefing'); GameState.phase='BRIEFING';
+  enterOverlay('BRIEFING', 'briefing');
 }
-function beginPlaying(){
-  hide('briefing'); show('hud'); show('vignette');
-  GameState.phase='PLAYING';
-  applyPlayerToCamera();
-  requestPointer();
-  setRoomDrone('entry');
-  updateHeldItem();
+
+function beginPlaying() {
+  resumePlay();
+  setDrone(GameState.world.room);
+  showRoomName(GameState.world.room);
 }
-function winGame(){
-  GameState.phase='WIN'; releasePointer(); hide('hud'); hide('vignette');
-  $('winText').innerHTML='You sat in the chair. You read the entry dated tomorrow. '+
-    'It described, in perfect detail, everything you had done today — and what you are about to do.<br><br>'+
-    'You found '+GameState.discovered.size+' of 8 classified observations.<br><br>'+
+
+function closeReader() {
+  const onClose = Reader.onClose;
+  Reader.onClose = null;
+  if (onClose) onClose();
+  else resumePlay();
+}
+
+function quitToMenu() {
+  hide('hud');
+  hide('vignette');
+  setDrone(null);
+  enterOverlay('MENU', 'menu');
+}
+
+function winGame() {
+  hide('hud');
+  hide('vignette');
+  $('winText').textContent = 'You read the entry dated tomorrow. It described what you had done today, ' +
+    `and what you are about to do. You found ${GameState.discovered.size} of ${CODEX.length} classified observations. ` +
     'OPERATION VEIL was never decommissioned. It is still recruiting.';
-  show('win');
-}
-function restartGame(){
-  // rebuild everything
-  location.reload();
+  enterOverlay('WIN', 'win');
 }
 
-// ===========================================================================
-// CAMERA / MOVEMENT
-// ===========================================================================
-function applyPlayerToCamera(){
-  const p=GameState.player;
-  camera.position.set(p.pos.x, p.pos.y, p.pos.z);
-  camera.rotation.set(0,0,0);
-  camera.rotateY(p.rot.yaw); camera.rotateX(p.rot.pitch);
-}
-function processInput(){
-  const p=GameState.player;
-  // mouse look
-  const sens=0.0022;
-  p.rot.yaw -= InputState.mouseDX*sens;
-  p.rot.pitch -= InputState.mouseDY*sens;
-  p.rot.pitch=Math.max(-1.4,Math.min(1.4,p.rot.pitch));
-  InputState.mouseDX=0; InputState.mouseDY=0;
-
-  // crouch
-  p.crouching = !!InputState.keys['ShiftLeft']||!!InputState.keys['ShiftRight'];
-  const targetH = p.crouching?Config.CROUCH_HEIGHT:Config.PLAYER_HEIGHT;
-
-  // movement
-  let fwd=0, str=0;
-  if(InputState.keys['KeyW']) fwd+=1;
-  if(InputState.keys['KeyS']) fwd-=1;
-  if(InputState.keys['KeyD']) str+=1;
-  if(InputState.keys['KeyA']) str-=1;
-  const speed=(p.crouching?Config.CROUCH_SPEED:Config.PLAYER_SPEED)*GameState.time.delta;
-  const yaw=p.rot.yaw;
-  const sinY=Math.sin(yaw), cosY=Math.cos(yaw);
-  // forward vector in -Z when yaw=0
-  let dx = (-sinY*fwd + cosY*str)*speed;
-  let dz = (-cosY*fwd - sinY*str)*speed;
-  const moving=(fwd!==0||str!==0);
-  if(moving) tryMove(dx,dz);
-
-  // head bob + footsteps
-  const w=GameState.world;
-  if(moving){
-    w.headBob+=GameState.time.delta;
-    w.footTimer+=GameState.time.delta;
-    const step=p.crouching?0.6:0.42;
-    if(w.footTimer>step){ w.footTimer=0; playFootstep(w.currentRoom==='server'); }
-  } else { w.footTimer=0.99; }
-
-  // gravity (mostly flat; height eases to target)
-  p.pos.y += (targetH - p.pos.y)*Math.min(1, GameState.time.delta*10);
-  if(p.pos.y<Config.CROUCH_HEIGHT) p.pos.y=Config.CROUCH_HEIGHT;
-
-  // apply to camera with head bob
-  let bobY=0;
-  if(moving) bobY=Math.sin(w.headBob*Config.HEAD_BOB_FREQ*Math.PI*2)*Config.HEAD_BOB_AMP;
-  camera.position.set(p.pos.x, p.pos.y+bobY, p.pos.z);
-  camera.rotation.set(0,0,0); camera.rotateY(p.rot.yaw); camera.rotateX(p.rot.pitch);
-}
-function tryMove(dx,dz){
-  const p=GameState.player.pos;
-  if(isWalkable(p.x+dx, p.z)) p.x+=dx;
-  if(isWalkable(p.x, p.z+dz)) p.z+=dz;
+function restartGame() {
+  GameState.phase = 'RESTART';
+  GameState = freshState(GameState.audio);
+  setDrone(null);
+  buildScene();
+  applyCamera(0);
+  updateCounter();
+  updateHeldItem();
+  clearExamine();
+  $('invName').textContent = '—';
+  $('invDesc').textContent = 'Select an item to examine.';
+  quitToMenu();
 }
 
 // ===========================================================================
-// UPDATE (animations, room detection, secrets)
+// INPUT AND BOOT
 // ===========================================================================
-function update(dt){
-  const t=GameState.time.elapsed, p=GameState.player, w=GameState.world;
+const KEY_ACTIONS = {
+  PLAYING: {
+    KeyE: interact,
+    Tab: () => { renderInventory(); enterOverlay('INVENTORY', 'inventory'); },
+    KeyC: () => { renderCodex(); enterOverlay('CODEX', 'codex'); },
+    KeyF: () => {
+      GameState.player.flashlightOn = !GameState.player.flashlightOn;
+      flashlight.intensity = GameState.player.flashlightOn ? 1.8 : 0;
+      playClick();
+    },
+    KeyG: dropHeldItem,
+    KeyR: () => {
+      if (GameState.inventory.includes('logbook')) openReader('FIELD LOGBOOK', LOGBOOK_PAGES, null);
+    },
+    Escape: () => enterOverlay('PAUSED', 'pause'),
+  },
+  INVENTORY: { Tab: resumePlay, Escape: resumePlay },
+  CODEX: { KeyC: resumePlay, Escape: resumePlay },
+  PAUSED: { Escape: resumePlay },
+  READING: { Escape: closeReader },
+};
 
-  // room detection
-  const room=currentRoomAt(p.pos.x,p.pos.z);
-  if(room!==w.currentRoom){
-    w.currentRoom=room;
-    onRoomChange(room);
-  }
-  // fog
-  const targetFog = (room==='anomaly')?Config.FOG_DENSITY_ANOMALY:Config.FOG_DENSITY_NORMAL;
-  scene.fog.density += (targetFog - scene.fog.density)*Math.min(1,dt*1.5);
-
-  // flicker lights
-  for(const fl of animObjects.flickerLights){
-    if(Math.random()<0.05) fl.light.intensity=Math.random()*0.5+0.5;
-    else fl.light.intensity += (fl.base-fl.light.intensity)*0.2;
-  }
-  // clock hands
-  if(animObjects.clockHand && !animObjects.clockHand.stopped){
-    animObjects.clockHand.hour.rotation.z = -t*0.2;
-    animObjects.clockHand.min.rotation.z = -t*0.2*12;
-  }
-  // floating shapes
-  for(const s of animObjects.floatShapes){
-    s.mesh.position.y = s.baseY + Math.sin(t+s.ph)*0.3;
-    s.mesh.position.x += s.vx*dt; s.mesh.position.z += s.vz*dt;
-    if(s.mesh.position.x<-23||s.mesh.position.x>-9) s.vx*=-1;
-    if(s.mesh.position.z<-50||s.mesh.position.z>-40) s.vz*=-1;
-    s.mesh.rotation.y += s.rs*dt; s.mesh.rotation.x += s.rs*0.5*dt;
-  }
-  // coin hover + item pulse
-  for(const id in itemMeshes){
-    const rec=itemMeshes[id]; if(!rec.mesh.parent) continue;
-    rec.mesh.material.emissiveIntensity = Math.sin(t*2)*0.3+0.5;
-    if(rec.def.hovering){ rec.mesh.position.y=rec.baseY+Math.sin(t*2)*0.1; rec.mesh.rotation.y+=dt; }
-    else { rec.mesh.rotation.y+=dt*0.5; }
-  }
-  // server LEDs
-  for(const led of animObjects.serverLEDs){
-    led.acc+=dt;
-    if(led.acc>led.t){ led.acc=0; led.t=Math.random()*0.5+0.3; led.on=!led.on;
-      if(led.mesh) led.mesh.material.emissiveIntensity=led.on?1:0.1;
-      if(led.light) led.light.intensity=led.on?led.baseInt:0.05;
-    }
-  }
-
-  // photo developing near projector
-  if(has('photo') && room==='archive' && p.pos.distanceTo(new THREE.Vector3(-16,1.7,-16))<5
-     && w.photoRevealed<1){
-    w.photoRevealed=Math.min(1, w.photoRevealed+dt/5);
-    drawPhoto(animObjects.projectorCanvas, w.photoRevealed);
-    animObjects.projectorTex.needsUpdate=true;
-    if(w.photoRevealed>=1) hudMsg('The image resolves: SGT. R. KOVACS.',2500);
-  }
-
-  // mirror symbol (window held 5s)
-  if(mirrorHolding && room==='obs' && has('mirror')){
-    w.mirrorTimer+=dt;
-    if(w.mirrorTimer>=5){
-      animObjects.mirrorSymbol.visible=true;
-      if(!GameState.discovered.has('mirror_symbol')) discover('mirror_symbol');
-    }
-  } else if(room!=='obs'){ mirrorHolding=false; w.mirrorTimer=0; }
-
-  // morse from radio
-  if(has('radio')){
-    GameState.audio.morseNext-=dt;
-    if(GameState.audio.morseNext<=0){ playMorse(); GameState.audio.morseNext=20+Math.random()*20; }
-  }
-
-  // secrets
-  checkSecretsPerFrame(dt);
-
-  // crosshair / prompt
-  updateReticle();
-}
-
-function onRoomChange(room){
-  const names={entry:'ENTRY CHECKPOINT', ops:'OPERATIONS ROOM', server:'SERVER ROOM',
-    anomaly:'ANOMALY CHAMBER — ROOM 7', archive:'ARCHIVE', obs:'OBSERVATION DECK'};
-  const rn=$('roomName');
-  if(rn){ rn.textContent=names[room]||room.toUpperCase(); rn.style.opacity='1';
-    clearTimeout(rn._t); rn._t=setTimeout(()=>rn.style.opacity='0',3000); }
-  setRoomDrone(room);
-}
-
-function updateReticle(){
-  const tgt=findInteractable();
-  const dot=$('chDot');
-  if(tgt){
-    dot.setAttribute('fill','#d4a820');
-    const labels={pickup:'[E] PICK UP', map:'[E] EXAMINE MAP', terminal:'[E] USE TERMINAL',
-      clock:'[E] OBSERVE CLOCK', projector:'[E] USE PROJECTOR', window:'[E] USE WINDOW',
-      finallog:'[E] READ FINAL ENTRY'};
-    let txt=labels[tgt.type]||'[E] INTERACT';
-    if(tgt.type==='pickup'){ const d=ITEM_DEFS.find(x=>x.id===tgt.id); txt='[E] PICK UP — '+d.name; }
-    if(tgt.type==='pickup' && tgt.id==='logbook') txt='[E] PICK UP — Logbook  ([R] to read when held)';
-    setPrompt(txt);
-  } else {
-    dot.setAttribute('fill','#ffffff');
-    setPrompt(GameState.player.heldId==='logbook'?'[TAB/R] READ LOGBOOK':'');
-  }
-}
-
-// ===========================================================================
-// RENDER LOOP
-// ===========================================================================
-function render(){ renderer.render(scene,camera);
-  if((GameState.phase==='INVENTORY') && examineMesh){
-    examineMesh.rotation.y+=0.02; examineMesh.rotation.x+=0.008;
-    examineRenderer.render(examineScene,examineCam);
-  }
-}
-function gameLoop(timestamp){
-  try{
-    GameState.time.delta=Math.min((timestamp-lastTime)/1000, Config.DELTA_CAP);
-    lastTime=timestamp;
-    GameState.time.elapsed += GameState.time.delta;
-    if(GameState.phase==='PLAYING'){ processInput(); update(GameState.time.delta); }
-    render();
-  }catch(e){ console.error('Loop error:',e); }
-  requestAnimationFrame(gameLoop);
-}
-
-// ===========================================================================
-// INIT
-// ===========================================================================
-function initThree(){
-  const canvas=$('gameCanvas');
-  renderer=new THREE.WebGLRenderer({canvas:canvas,antialias:true});
-  renderer.setSize(window.innerWidth,window.innerHeight);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
-  renderer.shadowMap.enabled=true;
-  renderer.shadowMap.type=THREE.PCFSoftShadowMap;
-
-  scene=new THREE.Scene();
-  scene.background=new THREE.Color(0x05060a);
-  scene.fog=new THREE.FogExp2(0x05060a, Config.FOG_DENSITY_NORMAL);
-
-  camera=new THREE.PerspectiveCamera(72, window.innerWidth/window.innerHeight, 0.05, 120);
-
-  scene.add(new THREE.AmbientLight(0x404048, 0.5));
-
-  raycaster=new THREE.Raycaster();
-
-  // flashlight attached to camera
-  flashlight=new THREE.SpotLight(0xffffff,0,18,Math.PI/8,0.3,1.2);
-  flashlight.castShadow=true;
-  flashTarget=new THREE.Object3D();
-  flashTarget.position.set(0,0,-1);
-  camera.add(flashlight); camera.add(flashTarget);
-  flashlight.position.set(0,0,0.1); flashlight.target=flashTarget;
-  scene.add(camera);
-
-  window.addEventListener('resize', ()=>{
-    camera.aspect=window.innerWidth/window.innerHeight; camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth,window.innerHeight);
+function initInput() {
+  const canvas = renderer.domElement;
+  document.addEventListener('keydown', event => {
+    if (event.code === 'Tab') event.preventDefault();
+    InputState.keys[event.code] = true;
+    const action = !event.repeat && (KEY_ACTIONS[GameState.phase] || {})[event.code];
+    if (action) action();
+  });
+  document.addEventListener('keyup', event => { InputState.keys[event.code] = false; });
+  window.addEventListener('blur', () => { InputState.keys = {}; InputState.dragging = false; });
+  canvas.addEventListener('mousedown', () => {
+    if (GameState.phase !== 'PLAYING') return;
+    InputState.dragging = true;
+    if (!InputState.locked) requestLook();
+  });
+  document.addEventListener('mouseup', () => { InputState.dragging = false; });
+  document.addEventListener('mousemove', event => {
+    if (GameState.phase !== 'PLAYING' || !(InputState.locked || InputState.dragging)) return;
+    InputState.lookX += event.movementX;
+    InputState.lookY += event.movementY;
+  });
+  document.addEventListener('pointerlockchange', () => {
+    InputState.locked = document.pointerLockElement === canvas;
+    if (!InputState.locked && GameState.phase === 'PLAYING') enterOverlay('PAUSED', 'pause');
   });
 }
 
-function bindUI(){
-  $('beginBtn').onclick=()=>{ initAudio(); startGame(); };
-  $('continueBtn').onclick=beginPlaying;
-  $('resumeBtn').onclick=resumeGame;
-  $('ctrlBtn').onclick=()=>{ const c=$('controlsBox'); c.classList.toggle('hidden'); };
-  $('quitBtn').onclick=quitToMenu;
-  $('restartBtn').onclick=restartGame;
-  $('termClose').onclick=closeReading;
-  $('readClose').onclick=closeReading;
-  $('readPrev').onclick=()=>{ if(GameState.world.logbookPage>0){GameState.world.logbookPage--; showLogPage();} };
-  $('readNext').onclick=()=>{ if(GameState.world.logbookPage<LOGBOOK_PAGES.length-1){GameState.world.logbookPage++; showLogPage();} };
+function initRenderer() {
+  renderer = new THREE.WebGLRenderer({ canvas: $('gameCanvas'), antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.15;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.autoUpdate = false;
+  camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.05, 120);
+  raycaster = new THREE.Raycaster();
+  flashlight = new THREE.SpotLight(0xffffff, 0, 18, Math.PI / 8, 0.4, 1.2);
+  flashlight.target.position.set(0, 0, -1);
+  camera.add(flashlight, flashlight.target);
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
 }
 
-function boot(){
-  GameState=freshState();
-  initThree();
-  resetWalkable();
-  buildWorld();
+function bindButtons() {
+  const clicks = {
+    beginBtn: openBriefing, continueBtn: beginPlaying, resumeBtn: resumePlay, quitBtn: quitToMenu,
+    ctrlBtn: () => $('controlsBox').classList.toggle('hidden'), restartBtn: restartGame,
+    termClose: resumePlay, readClose: closeReader,
+    readPrev: () => showPage(-1), readNext: () => showPage(1),
+  };
+  for (const id in clicks) $(id).onclick = clicks[id];
+}
+
+function boot() {
+  if (!window.THREE) return;
+  GameState = freshState();
+  initRenderer();
+  buildScene();
   setupExamine();
   initInput();
-  bindUI();
-  updateCodexCounter();
-  renderCodex();
-  applyPlayerToCamera();
-  GameState.phase='MENU';
-  hide('loading'); show('menu');
-  lastTime=performance.now();
+  bindButtons();
+  updateCounter();
+  applyCamera(0);
+  hide('loading');
+  enterOverlay('MENU', 'menu');
+  lastTime = performance.now();
   requestAnimationFrame(gameLoop);
 }
 
