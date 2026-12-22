@@ -53,8 +53,9 @@ export const Config = {
   DISPLACEMENT_DURATION: 1600,
 
   // Doors
-  DOOR_OPEN_SPEED: 1.4,
-  DOOR_TRIGGER_RANGE: 1.6,
+  DOOR_OPEN_SPEED: 2.6,
+  DOOR_PASSABLE: 0.6,       // slide amount at which the player fits through
+  DOOR_TRIGGER_RANGE: 2.2,
   DOOR_OPEN_TIME: 3.0,
 
   // Audio

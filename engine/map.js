@@ -27,7 +27,7 @@ export function isWall(mapState, x, y) {
   if (cell === Config.CELL_DOOR) {
     const key = `${Math.floor(x)},${Math.floor(y)}`;
     const door = mapState.doors[key];
-    return door ? door.offset < 1.0 : true;
+    return door ? door.offset < Config.DOOR_PASSABLE : true;
   }
   return true;
 }
