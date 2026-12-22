@@ -20,7 +20,7 @@ html, body {
 #gameCanvas {
   display: block;
   cursor: crosshair;
-  image-rendering: pixelated;
+  image-rendering: auto;
   max-width:  min(100vw, calc(100vh * 4 / 3));
   max-height: min(100vh, calc(100vw * 3 / 4));
   width: 100%; height: auto;

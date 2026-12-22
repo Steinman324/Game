@@ -110,8 +110,19 @@ function drawSignalBar(ctx, player) {
 
 // ── data fragment counter ──────────────────────────────────────────────────────
 
-function drawDataCounter(ctx, scannedCount, totalTypes) {
+function drawDataCounter(ctx, scannedCount, totalTypes, found) {
   const x = 12, y = H - 58;
+  ctx.font = '10px monospace';
+  ctx.fillStyle = 'rgba(8,12,16,0.7)';
+  ctx.fillRect(x - 2, y - 76, 100, 56);
+  ['WANDERER', 'OBSERVER', 'ECHO', 'RESONATOR'].forEach((type, i) => {
+    ctx.fillStyle = found.has(type) ? '#c8f0ee' : '#4f7f7d';
+    ctx.fillText(`${found.has(type) ? '[x]' : '[ ]'} ${type}`, x, y - 66 + i * 13);
+  });
+  ctx.fillStyle = '#7ececa';
+  ctx.textAlign = 'center';
+  if (scannedCount === 0) ctx.fillText('Aim at an anomaly and hold E to scan', W / 2, H - 12);
+  ctx.textAlign = 'left';
   ctx.fillStyle = '#7ececa';
   ctx.font = '11px monospace';
   ctx.shadowColor = '#000'; ctx.shadowBlur = 2;
@@ -267,7 +278,7 @@ export function drawMenu(ctx) {
   ctx.shadowBlur = 10;
   ctx.fillStyle = '#c8f0ee';
   ctx.font = 'bold 18px monospace';
-  ctx.fillText('ENTER  to begin', W/2, H/2 + 138);
+  ctx.fillText('CLICK  to begin', W/2, H/2 + 138);
   ctx.shadowBlur = 0;
   ctx.textAlign = 'left';
 }
@@ -288,7 +299,7 @@ export function drawWin(ctx) {
   ctx.fillText('Signal stable. Data archived.', W/2, H/2 + 34);
   ctx.fillStyle = '#7ececa';
   ctx.font = '14px monospace';
-  ctx.fillText('ENTER  to restart', W/2, H/2 + 80);
+  ctx.fillText('CLICK  to restart', W/2, H/2 + 80);
   ctx.textAlign = 'left';
 }
 
@@ -297,8 +308,8 @@ export function drawWin(ctx) {
 export function drawHUD(ctx, player, anomalies, mapState, scanProgress, scanTarget, logEntries) {
   drawMinimap(ctx, player, mapState, anomalies);
   drawSignalBar(ctx, player);
-  const scannedTypes = new Set(anomalies.filter(a => a.scanned).map(a => a.type)).size;
-  drawDataCounter(ctx, scannedTypes, 4);
+  const found = new Set(anomalies.filter(a => a.scanned).map(a => a.type));
+  drawDataCounter(ctx, found.size, 4, found);
   drawCompass(ctx, player);
   drawScanReticle(ctx, scanProgress, scanTarget);
   drawLogHint(ctx, logEntries);

@@ -31,8 +31,9 @@ export function drawSpritesToBuffer(player, sprites) {
     const sH = Math.abs(Math.floor(H / transformY)) * scale;
     const sW = sH;
 
-    const drawStartY = Math.max(0,     Math.floor(H / 2 - sH / 2));
-    const drawEndY   = Math.min(H - 1, Math.floor(H / 2 + sH / 2));
+    const midY = H / 2 + Math.round(player.bobAmount) + (s.lift ?? 0) * H / transformY;
+    const drawStartY = Math.max(0,     Math.floor(midY - sH / 2));
+    const drawEndY   = Math.min(H - 1, Math.floor(midY + sH / 2));
     const drawStartX = Math.max(0,     Math.floor(screenX - sW / 2));
     const drawEndX   = Math.min(W - 1, Math.floor(screenX + sW / 2));
     if (drawEndX < drawStartX || drawEndY < drawStartY) continue;
@@ -41,7 +42,7 @@ export function drawSpritesToBuffer(player, sprites) {
     if (!texData) continue;
 
     const dist    = Math.sqrt(distSq);
-    const distSh  = Math.max(0.1, 1 - dist / Config.MAX_DEPTH * 0.85);
+    const distSh  = Math.max(0.35, 1 - dist / Config.MAX_DEPTH);
     const alpha   = s.alpha ?? 1.0;
 
     for (let sx = drawStartX; sx <= drawEndX; sx++) {
@@ -51,11 +52,11 @@ export function drawSpritesToBuffer(player, sprites) {
       const texX = Math.max(0, Math.min(T - 1, Math.floor(texXfrac * T)));
 
       for (let sy = drawStartY; sy <= drawEndY; sy++) {
-        const texYfrac = (sy - (H / 2 - sH / 2)) / sH;
+        const texYfrac = (sy - (midY - sH / 2)) / sH;
         const texY = Math.max(0, Math.min(T - 1, Math.floor(texYfrac * T)));
 
         const src = (texY * T + texX) * 4;
-        if (texData.data[src + 3] < 32) continue; // transparent pixel
+        if (texData.data[src + 3] < 4) continue; // transparent pixel
 
         const a = (texData.data[src + 3] / 255) * alpha;
         const dst = (sy * W + sx) * 4;

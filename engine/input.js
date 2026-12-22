@@ -64,8 +64,13 @@ function onKeyUp(e) {
   }
 }
 
+function lockPointer() {
+  if (!_canvas || InputState.pointerLocked) return;
+  try { _canvas.requestPointerLock()?.catch?.(() => {}); } catch (e) {}
+}
+
 function onMouseDown(e) {
-  if (_canvas && !InputState.pointerLocked) _canvas.requestPointerLock();
+  lockPointer();
 }
 
 function onMouseMove(e) {
@@ -84,7 +89,7 @@ export function initInput(canvas) {
   document.addEventListener('mousemove', onMouseMove);
   document.addEventListener('pointerlockchange', onPointerLockChange);
   canvas.addEventListener('click', () => {
-    if (!InputState.pointerLocked) canvas.requestPointerLock();
+    lockPointer();
   });
 }
 

@@ -12,33 +12,47 @@ export const zBuffer = new Float32Array(W);
 // Reused column temp buffer for Resonator warp
 const _colTemp = new Uint8Array(H * 4);
 
-// ── floor / ceiling gradient initialisation ────────────────────────────────────
-// Pre-compute per-row shading for floor/ceiling using Lode-style floor casting.
-// We skip full texture sampling (no external assets); use solid gradient instead.
-function clearFrame() {
+// ── lighting ───────────────────────────────────────────────────────────────────
+const FOG = [6, 13, 19];
+const fogAt = dist => 1 / (1 + dist * dist * 0.012);
+// Ceiling lamps sit every 4 cells
+function lampAt(wx, wy) {
+  const fx = (wx % 4) - 2, fy = (wy % 4) - 2;
+  return 0.5 + 0.95 * Math.max(0, 1 - (fx * fx + fy * fy) / 4.5);
+}
+
+function castPlanes(player, textures, horizon) {
+  const { x: px, y: py, dirX, dirY, planeX, planeY } = player;
+  const T = Config.TEX_SIZE;
+
   for (let y = 0; y < H; y++) {
-    const t = y / H; // 0 = top, 1 = bottom
-    let r, g, b;
-    if (y < HH) {
-      // Ceiling: near-black at top, slightly lighter at horizon
-      const f = y / HH;
-      r = Math.floor(13 + f * 10);
-      g = Math.floor(14 + f * 11);
-      b = Math.floor(18 + f * 12);
-    } else {
-      // Floor: lighter near horizon, darker at bottom
-      const f = 1 - (y - HH) / HH;
-      r = Math.floor(18 + f * 10);
-      g = Math.floor(20 + f * 10);
-      b = Math.floor(24 + f * 12);
-    }
-    const rowBase = y * W * 4;
-    for (let x = 0; x < W; x++) {
-      const i = rowBase + x * 4;
-      frameBuf[i]   = r;
-      frameBuf[i+1] = g;
-      frameBuf[i+2] = b;
-      frameBuf[i+3] = 255;
+    const isFloor = y >= horizon;
+    const dist = HH / Math.max(1, Math.abs(y - horizon + 0.5));
+    const fog = fogAt(dist);
+    const tex = (isFloor ? textures.floor : textures.ceiling).data;
+
+    let wx = px + (dirX - planeX) * dist;
+    let wy = py + (dirY - planeY) * dist;
+    const stepX = 4 * planeX * dist / W;
+    const stepY = 4 * planeY * dist / W;
+
+    // Two pixels per sample: halves the cost, barely visible
+    for (let x = 0, i = y * W * 4; x < W; x += 2, i += 8, wx += stepX, wy += stepY) {
+      const src = ((((wy * T) & (T - 1)) * T) + ((wx * T) & (T - 1))) * 4;
+      const panel = !isFloor && Math.abs((((wx % 4) + 4) % 4) - 2) < 0.45
+                             && Math.abs((((wy % 4) + 4) % 4) - 2) < 0.16;
+      if (panel) {
+        frameBuf[i]     = FOG[0] + 170 * fog;
+        frameBuf[i + 1] = FOG[1] + 240 * fog;
+        frameBuf[i + 2] = FOG[2] + 230 * fog;
+      } else {
+        const l = lampAt(Math.abs(wx), Math.abs(wy)) * fog;
+        frameBuf[i]     = FOG[0] + (tex[src]     * l - FOG[0] * fog);
+        frameBuf[i + 1] = FOG[1] + (tex[src + 1] * l * 1.04 - FOG[1] * fog);
+        frameBuf[i + 2] = FOG[2] + (tex[src + 2] * l * 1.04 - FOG[2] * fog);
+      }
+      frameBuf[i + 3] = 255;
+      frameBuf.copyWithin(i + 4, i, i + 4);
     }
   }
 }
@@ -46,11 +60,10 @@ function clearFrame() {
 // ── main wall cast ────────────────────────────────────────────────────────────
 
 export function castWalls(player, mapState, textures) {
-  clearFrame();
-
   const { grid, doors } = mapState;
   const { x: px, y: py, dirX, dirY, planeX, planeY, bobAmount } = player;
   const bob = Math.round(bobAmount);
+  castPlanes(player, textures, HH + bob);
   const T = Config.TEX_SIZE;
 
   for (let col = 0; col < W; col++) {
@@ -134,11 +147,14 @@ export function castWalls(player, mapState, textures) {
     }
     texX = Math.max(0, Math.min(T - 1, texX));
 
-    const sideShade = (side === 1 && !doorHit) ? Config.WALL_SHADE_SIDE : 1.0;
-    const distShade = Math.max(0.18, 1.0 - perpWallDist / Config.MAX_DEPTH * 0.82);
-    const shade = sideShade * distShade;
+    const fog = fogAt(perpWallDist);
+    // Sample the lamp slightly in front of the wall face
+    const hitX = px + rayDirX * (perpWallDist - 0.05);
+    const hitY = py + rayDirY * (perpWallDist - 0.05);
+    const light = lampAt(hitX, hitY) * ((side === 1 && !doorHit) ? Config.WALL_SHADE_SIDE + 0.12 : 1.0) * fog;
+    // Veins, stripes and glyphs glow on their own
+    const emissive = !doorHit && cellType > 1;
 
-    const colH = drawEnd - drawStart;
     const step = T / lineHeight;
     let texPos = (drawStart - bob - (HH - lineHeight / 2)) * step;
 
@@ -147,9 +163,13 @@ export function castWalls(player, mapState, textures) {
       texPos += step;
       const src = (texY * T + texX) * 4;
       const dst = (y * W + col) * 4;
-      frameBuf[dst]   = texData.data[src]   * shade;
-      frameBuf[dst+1] = texData.data[src+1] * shade;
-      frameBuf[dst+2] = texData.data[src+2] * shade;
+      const g = texData.data[src+1];
+      const l = emissive && g > 150 ? Math.max(light, fog * 1.1) : light;
+      // Darken toward floor and ceiling
+      const edge = 0.72 + 0.28 * Math.min(1, Math.min(texY, T - texY) / (T * 0.18));
+      frameBuf[dst]   = FOG[0] * (1 - fog) + texData.data[src]   * l * edge;
+      frameBuf[dst+1] = FOG[1] * (1 - fog) + g                   * l * edge;
+      frameBuf[dst+2] = FOG[2] * (1 - fog) + texData.data[src+2] * l * edge;
       frameBuf[dst+3] = 255;
     }
   }
@@ -202,6 +222,18 @@ export function applyResonatorWarp(anomalies, player) {
   }
 }
 
+const vignette = new Float32Array(W * H);
+for (let y = 0; y < H; y++) {
+  for (let x = 0; x < W; x++) {
+    const d = ((x / W - 0.5) ** 2 + (y / H - 0.5) ** 2) * 2;
+    vignette[y * W + x] = 1 - 0.55 * d * d - 0.15 * d;
+  }
+}
+
 export function commitFrame(ctx) {
+  for (let p = 0, i = 0; p < vignette.length; p++, i += 4) {
+    const v = vignette[p];
+    frameBuf[i] *= v; frameBuf[i+1] *= v; frameBuf[i+2] *= v;
+  }
   ctx.putImageData(frameImgData, 0, 0);
 }

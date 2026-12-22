@@ -54,6 +54,10 @@ function resetGame() {
 
 function init() {
   initInput(canvas);
+  canvas.addEventListener('click', () => {
+    window.focus();
+    if (gameState === Config.STATE_MENU || gameState === Config.STATE_WIN) InputState.confirm = true;
+  });
   initAudio();
   textures  = loadTextures();
   resetGame();
@@ -218,7 +222,7 @@ function render() {
     case Config.STATE_LOG_OPEN: {
       castWalls(player, mapState, textures);
       applyResonatorWarp(anomalies, player);
-      const sprites = buildAnomalySprites(anomalies, textures, totalTime);
+      const sprites = buildAnomalySprites(anomalies, player, textures, totalTime);
       drawSpritesToBuffer(player, sprites);
       commitFrame(ctx);
       drawHUD(ctx, player, anomalies, mapState, scanProgress, scanTarget, log.entries.length);
@@ -229,7 +233,7 @@ function render() {
     case Config.STATE_DISPLACED: {
       castWalls(player, mapState, textures);
       applyResonatorWarp(anomalies, player);
-      const sprites = buildAnomalySprites(anomalies, textures, totalTime);
+      const sprites = buildAnomalySprites(anomalies, player, textures, totalTime);
       drawSpritesToBuffer(player, sprites);
       commitFrame(ctx);
       drawHUD(ctx, player, anomalies, mapState, 0, null, log.entries.length);

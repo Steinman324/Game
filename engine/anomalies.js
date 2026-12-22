@@ -106,9 +106,12 @@ function updateEcho(a, player, delta, totalTime) {
   a.sampleTimer = (a.sampleTimer ?? 0) + delta * 1000;
   if (a.sampleTimer >= Config.ECHO_SAMPLE_INTERVAL) {
     a.sampleTimer = 0;
-    // O(1) circular buffer insert
-    a.trail[a.trailHead] = { x: player.x, y: player.y };
-    a.trailHead = (a.trailHead + 1) % Config.ECHO_TRAIL_LENGTH;
+    // Only record movement, so standing still doesn't collapse the trail
+    const last = a.trail[(a.trailHead + Config.ECHO_TRAIL_LENGTH - 1) % Config.ECHO_TRAIL_LENGTH];
+    if (!last || Math.hypot(player.x - last.x, player.y - last.y) > 0.25) {
+      a.trail[a.trailHead] = { x: player.x, y: player.y };
+      a.trailHead = (a.trailHead + 1) % Config.ECHO_TRAIL_LENGTH;
+    }
   }
 }
 
@@ -123,41 +126,47 @@ export function findScanTarget(anomalies, player, mapState) {
   let best = null, bestDist = Infinity;
 
   for (const a of anomalies) {
-    if (a.scanned && a.type !== 'ECHO') continue; // Echo can be re-scanned but won't add new entries
-    const dx = a.x - player.x, dy = a.y - player.y;
-    const dist = Math.sqrt(dx * dx + dy * dy);
-    if (dist > Config.SCAN_RANGE) continue;
+    if (a.scanned) continue;
+    // The Echo is scanned through its ghosts
+    const points = a.type === 'ECHO' ? a.trail.filter(Boolean) : [a];
+    for (const p of points) {
+      const dx = p.x - player.x, dy = p.y - player.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > Config.SCAN_RANGE || dist < 0.8) continue;
 
-    // Angle check: is anomaly within scan cone?
-    const dot = (dx / dist) * player.dirX + (dy / dist) * player.dirY;
-    if (dot < Math.cos(Config.SCAN_FOV_HALF)) continue;
+      // Angle check: is it within the scan cone?
+      const dot = (dx / dist) * player.dirX + (dy / dist) * player.dirY;
+      if (dot < Math.cos(Config.SCAN_FOV_HALF)) continue;
 
-    if (!hasLoS(player.x, player.y, a.x, a.y, mapState)) continue;
+      if (!hasLoS(player.x, player.y, p.x, p.y, mapState)) continue;
 
-    if (dist < bestDist) { bestDist = dist; best = a; }
+      if (dist < bestDist) { bestDist = dist; best = a; }
+    }
   }
   return best;
 }
 
 // ── sprite list for renderer ───────────────────────────────────────────────────
 
-export function buildAnomalySprites(anomalies, textures, totalTime) {
+export function buildAnomalySprites(anomalies, player, textures, totalTime) {
   const sprites = [];
   for (const a of anomalies) {
     if (a.type === 'ECHO') {
       // Ghost trail: each non-null trail entry becomes a translucent sprite
       for (let i = 0; i < Config.ECHO_TRAIL_LENGTH; i++) {
         const pos = a.trail[i];
-        if (!pos) continue;
+        if (!pos || Math.hypot(pos.x - player.x, pos.y - player.y) < 0.8) continue;
         // Older entries are more faded
         const age = ((a.trailHead - i + Config.ECHO_TRAIL_LENGTH) % Config.ECHO_TRAIL_LENGTH);
         const alpha = Math.max(0, 1 - age / Config.ECHO_TRAIL_LENGTH);
-        sprites.push({ x: pos.x, y: pos.y, texture: textures.echo, alpha, scale: 0.6 });
+        sprites.push({ x: pos.x, y: pos.y, texture: textures.echo, alpha: alpha * 0.7, scale: 0.7, lift: 0.1 });
       }
       continue;
     }
     const tex = textures[a.type.toLowerCase()];
-    sprites.push({ x: a.x, y: a.y, texture: tex, scale: 0.85, anomaly: a });
+    const float = a.type === 'OBSERVER' ? 0.05 : Math.sin(totalTime * 2 + a.id) * 0.06;
+    const pulse = a.type === 'RESONATOR' ? 1 + Math.sin(a.pulsePhase) * 0.12 : 1;
+    sprites.push({ x: a.x, y: a.y, texture: tex, scale: 0.9 * pulse, lift: float, anomaly: a });
   }
   return sprites;
 }

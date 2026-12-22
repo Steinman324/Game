@@ -17,7 +17,7 @@ export const Config = {
 
   // Raycasting
   NUM_RAYS: 640,
-  TEX_SIZE: 64,
+  TEX_SIZE: 128,
   MAX_DEPTH: 24,
   WALL_SHADE_SIDE: 0.62,
 

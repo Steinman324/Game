@@ -1,269 +1,154 @@
 import { Config } from '../engine/config.js';
 
-const S = Config.TEX_SIZE; // 64
+const S = Config.TEX_SIZE;
 
-// ── helpers ────────────────────────────────────────────────────────────────────
+function hash(x, y) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
 
-function makeImg() {
+// Tileable value noise; `cells` = lattice cells across the texture.
+function noise(x, y, cells) {
+  const fx = x / S * cells, fy = y / S * cells;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy);
+  const tx = fx - x0, ty = fy - y0;
+  const sx = tx * tx * (3 - 2 * tx), sy = ty * ty * (3 - 2 * ty);
+  const v = (i, j) => hash((i + cells) % cells + cells * 97, (j + cells) % cells);
+  const a = v(x0, y0) + (v(x0 + 1, y0) - v(x0, y0)) * sx;
+  const b = v(x0, y0 + 1) + (v(x0 + 1, y0 + 1) - v(x0, y0 + 1)) * sx;
+  return a + (b - a) * sy;
+}
+
+const grain = (x, y) =>
+  (noise(x, y, 8) - 0.5) * 26 + (noise(x, y, 32) - 0.5) * 18 + (hash(x, y) - 0.5) * 8;
+
+// fn(x, y) returns [r, g, b, a?]
+function make(fn) {
   const img = new ImageData(S, S);
-  for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;
-  return img;
-}
-
-function spx(img, x, y, r, g, b, a = 255) {
-  if (x < 0 || x >= S || y < 0 || y >= S) return;
-  const i = (y * S + x) * 4;
-  img.data[i] = r; img.data[i+1] = g; img.data[i+2] = b; img.data[i+3] = a;
-}
-
-// Cheap deterministic noise — avoids Math.random() for reproducibility
-function hn(x, y) {
-  let h = (x * 374761393 + y * 1103515245) ^ 0;
-  h = (((h >> 13) ^ h) * 1664525) ^ 0;
-  return (h & 0x7f) - 63; // -63..63
-}
-
-function n8(x, y) { return ((hn(x,y) & 0x0f) - 7); } // -7..7
-
-// ── wall textures ──────────────────────────────────────────────────────────────
-
-// Type 1: Concrete — cool grey stone blocks
-function makeConcrete() {
-  const img = makeImg();
-  const BW = 20, BH = 10;
   for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
-      const row = Math.floor(y / BH);
-      const off = (row % 2) * (BW / 2);
-      const bx = (x + off) % BW;
-      const by = y % BH;
-      const grout = bx <= 1 || by <= 1;
-      const ns = hn(x, y) >> 3; // -8..7
-      if (grout) {
-        spx(img, x, y, 35+ns, 37+ns, 42+ns);
-      } else {
-        const bid = (row * 13 + Math.floor((x + off) / BW)) % 5;
-        const base = 78 + bid * 5 + ns;
-        spx(img, x, y, base-2, base, base+6);
-      }
+      const [r, g, b, a = 255] = fn(x, y);
+      img.data.set([r, g, b, a], (y * S + x) * 4);
     }
   }
   return img;
 }
 
-// Type 2: Teal-trim — dark teal panels with brighter edges
-function makeTealTrim() {
-  const img = makeImg();
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      const ns = n8(x, y);
-      const isEdge = (y % 16 < 2) || (x % 16 < 2);
-      const isAccent = (y % 16 === 0) || (x % 16 === 0);
-      let r = 22 + ns, g = 72 + ns, b = 70 + ns;
-      if (isEdge)   { r = 28; g = 95; b = 90; }
-      if (isAccent) { r = 20; g = 110; b = 105; }
-      spx(img, x, y, Math.max(0,r), Math.max(0,g), Math.max(0,b));
-    }
-  }
-  return img;
+const shade = (r, g, b, n) => [r + n, g + n, b + n];
+
+// Bevelled panel: light top/left edge, dark bottom/right edge, dark seam.
+function bevel(u, v, w, h) {
+  if (u < 2 || v < 2) return -38;
+  if (u < 5 || v < 5) return 22;
+  if (u > w - 4 || v > h - 4) return -18;
+  return 0;
 }
 
-// Type 3: Bio-vein — dark with glowing cyan veins
-function makeBioVein() {
-  const img = makeImg();
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      let r = 10, g = 16, b = 20;
-      const v1 = Math.abs((x + y * 0.4) % 22 - 11);
-      const v2 = Math.abs((x * 0.6 + y) % 18 - 9);
-      const vein = Math.min(v1, v2);
-      if (vein < 2.5) {
-        const intensity = (1 - vein / 2.5) ** 2;
-        r = Math.floor(8  + intensity * 30);
-        g = Math.floor(55 + intensity * 130);
-        b = Math.floor(55 + intensity * 140);
-      }
-      const ns = n8(x, y);
-      spx(img, x, y, Math.min(255, r + ns/4|0), Math.min(255, g + ns/4|0), Math.min(255, b + ns/4|0));
-    }
-  }
-  return img;
+function concrete(x, y) {
+  const row = Math.floor(y / 32);
+  const u = (x + (row % 2) * 32) % 64, v = y % 32;
+  const id = hash(Math.floor((x + (row % 2) * 32) / 64) % 2, row);
+  const stain = Math.max(0, noise(x, y * 0.25, 16) - 0.55) * 60 * (y / S);
+  return shade(92, 101, 112, grain(x, y) + bevel(u, v, 64, 32) + id * 16 - 8 - stain);
 }
 
-// Type 4: Symbol panel — near-black with cryptic glyphs
-function makeSymbolPanel() {
-  const img = makeImg();
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      const ns = n8(x, y);
-      let r = 20+ns/4|0, g = 24+ns/4|0, b = 30+ns/4|0;
-      // Grid lines
-      if (x % 16 === 0 || y % 16 === 0) { r = 32; g = 40; b = 48; }
-      spx(img, x, y, r, g, b);
-    }
-  }
-  // Draw glyph-like marks in each 16x16 cell
-  const glyphs = [
-    // cross
-    (img, ox, oy) => {
-      for (let i = 3; i < 13; i++) { spx(img,ox+8,oy+i,55,180,170); spx(img,ox+i,oy+8,55,180,170); }
-    },
-    // square
-    (img, ox, oy) => {
-      for (let i = 4; i < 12; i++) {
-        spx(img,ox+4,oy+i,55,180,170); spx(img,ox+11,oy+i,55,180,170);
-        spx(img,ox+i,oy+4,55,180,170); spx(img,ox+i,oy+11,55,180,170);
-      }
-    },
-    // diagonal X
-    (img, ox, oy) => {
-      for (let i = 3; i < 13; i++) {
-        spx(img,ox+i,oy+i,55,180,170);
-        spx(img,ox+i,oy+15-i,55,180,170);
-      }
-    },
-    // dot cluster
-    (img, ox, oy) => {
-      [[7,5],[8,5],[7,10],[8,10],[4,8],[11,8]].forEach(([dx,dy]) => {
-        spx(img,ox+dx,oy+dy,55,180,170);
-        spx(img,ox+dx+1,oy+dy,55,180,170);
-      });
-    },
-  ];
-  for (let cy = 0; cy < 4; cy++) {
-    for (let cx = 0; cx < 4; cx++) {
-      const g = glyphs[(cx + cy * 3 + cx*cy) % glyphs.length];
-      g(img, cx * 16, cy * 16);
-    }
-  }
-  return img;
+function tealPanel(x, y) {
+  const u = x % 64, v = y;
+  if (v >= 58 && v < 68) return v >= 61 && v < 65 ? [70, 215, 200] : [14, 48, 50];
+  const rivet = (u - 10) ** 2 + ((v % 64) - 10) ** 2 < 8 || (u - 54) ** 2 + ((v % 64) - 54) ** 2 < 8;
+  return shade(34, 86, 90, grain(x, y) * 0.6 + bevel(u, v % 64, 64, 64) + (rivet ? 40 : 0));
 }
 
-// Door texture — dark teal with sliding panel look
-function makeDoor() {
-  const img = makeImg();
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      const ns = n8(x, y);
-      const isFrame = x <= 3 || x >= S-4 || y <= 2 || y >= S-3;
-      const isPanel = y % 32 < 2;
-      let r = 30+ns/3|0, g = 55+ns/3|0, b = 55+ns/3|0;
-      if (isFrame)  { r = 20; g = 80; b = 78; }
-      if (isPanel)  { r = 18; g = 65; b = 63; }
-      spx(img, x, y, Math.max(0,r), Math.max(0,g), Math.max(0,b));
-    }
-  }
-  // Horizontal accent stripe
-  for (let x = 4; x < S-4; x++) {
-    spx(img, x, S/2,   40, 110, 105);
-    spx(img, x, S/2-1, 30,  90,  86);
-  }
-  return img;
+function bioVein(x, y) {
+  const n = noise(x, y, 4) * 0.65 + noise(x, y, 8) * 0.35;
+  const vein = Math.max(0, 1 - Math.abs(n - 0.5) * 22);
+  const g = grain(x, y) * 0.5;
+  return [22 + g + vein * 50, 32 + g + vein * 205, 38 + g + vein * 190];
 }
 
-// ── sprite textures ────────────────────────────────────────────────────────────
-
-// Wanderer — floating orb with inner glow
-function makeWanderer() {
-  const img = makeImg();
-  for (let i = 0; i < img.data.length; i += 4) img.data[i+3] = 0;
-  const cx = 32, cy = 32, R = 14;
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      const d = Math.sqrt((x-cx)**2 + (y-cy)**2);
-      if (d > R) continue;
-      const t = 1 - d / R;
-      const core = d < R * 0.4;
-      const r = core ? Math.floor(180 + t*60) : Math.floor(40  + t*80);
-      const g = core ? Math.floor(230 + t*20) : Math.floor(150 + t*80);
-      const b = core ? Math.floor(230 + t*20) : Math.floor(155 + t*90);
-      const a = Math.floor(180 + t * 70);
-      spx(img, x, y, r, g, b, a);
-    }
-  }
-  return img;
+function symbolPanel(x, y) {
+  const u = x % 32, v = y % 32;
+  const kind = Math.floor(hash(Math.floor(x / 32) + 3, Math.floor(y / 32) + 11) * 4);
+  const d = Math.hypot(u - 16, v - 16);
+  const inBox = u > 7 && u < 25 && v > 7 && v < 25;
+  const mark = inBox && [
+    Math.abs(d - 7) < 1.3 || d < 2,
+    Math.abs(u - 16) < 1.3 || Math.abs(v - 12) < 1.3,
+    Math.abs(u - v) < 1.5 || (v > 21 && u > 10),
+    Math.abs(Math.abs(u - 16) + Math.abs(v - 16) - 8) < 1.4,
+  ][kind];
+  if (mark) return [120, 225, 214];
+  return shade(30, 36, 50, grain(x, y) * 0.5 + bevel(u, v, 32, 32) * 0.5);
 }
 
-// Observer — elongated vertical form, faint outline
-function makeObserver() {
-  const img = makeImg();
-  for (let i = 0; i < img.data.length; i += 4) img.data[i+3] = 0;
-  const cx = 32;
-  // Body outline — tall narrow silhouette
-  for (let y = 10; y < 56; y++) {
-    const w = y < 20 ? 3 : y < 42 ? 7 : 4; // narrow at head, wider at body
-    for (let x = cx-w; x <= cx+w; x++) {
-      const edge = Math.abs(x - cx) >= w - 1;
-      const dist = Math.sqrt((x-cx)**2 + ((y-33)/1.5)**2);
-      const glow = Math.max(0, 1 - dist / (w + 6));
-      const r = edge ? 100 : Math.floor(40  + glow * 80);
-      const g = edge ? 200 : Math.floor(160 + glow * 70);
-      const b = edge ? 195 : Math.floor(165 + glow * 75);
-      const a = edge ? 220 : Math.floor(100 + glow * 120);
-      spx(img, x, y, r, g, b, a);
-    }
-  }
-  // Eyes
-  spx(img, cx-3, 22, 255, 255, 240, 255);
-  spx(img, cx+3, 22, 255, 255, 240, 255);
-  return img;
+function door(x, y) {
+  if (x < 8 || x >= S - 8 || y < 6) return shade(52, 60, 68, grain(x, y));
+  if (Math.abs(x - S / 2) < 2) return [8, 14, 18];
+  if (y > 56 && y < 72) return ((x + y) % 16 < 8) ? [66, 190, 176] : [12, 40, 42];
+  return shade(44, 72, 80, grain(x, y) * 0.5 + bevel(x % 64, y % 42, 64, 42) * 0.6);
 }
 
-// Echo — translucent ghost trail (player-shaped smear)
-function makeEcho() {
-  const img = makeImg();
-  for (let i = 0; i < img.data.length; i += 4) img.data[i+3] = 0;
-  const cx = 32;
-  for (let y = 14; y < 58; y++) {
-    const w = y < 22 ? 5 : 8;
-    for (let x = cx-w; x <= cx+w; x++) {
-      const d = Math.sqrt((x-cx)**2 + (y-36)**2);
-      const a = Math.floor(60 + (1 - d / 20) * 80);
-      if (a <= 0) continue;
-      spx(img, x, y, 150, 210, 205, Math.max(0, Math.min(255, a)));
-    }
-  }
-  return img;
+function floor(x, y) {
+  const u = x % 64, v = y % 64;
+  const grate = u > 12 && u < 52 && v > 12 && v < 52 && hash(x >> 6, y >> 6) > 0.6 && v % 8 < 3;
+  return shade(52, 60, 68, grain(x, y) + bevel(u, v, 64, 64) * 0.8 - (grate ? 34 : 0));
 }
 
-// Resonator — pulsing geometric ring
-function makeResonator() {
-  const img = makeImg();
-  for (let i = 0; i < img.data.length; i += 4) img.data[i+3] = 0;
-  const cx = 32, cy = 32;
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      const d = Math.sqrt((x-cx)**2 + (y-cy)**2);
-      const ring1 = Math.abs(d - 16);
-      const ring2 = Math.abs(d - 8);
-      if (ring1 < 2.5 || ring2 < 1.5) {
-        const t = ring1 < ring2 ? 1 - ring1/2.5 : 1 - ring2/1.5;
-        spx(img, x, y, Math.floor(40+t*80), Math.floor(180+t*70), Math.floor(175+t*75), Math.floor(160+t*90));
-      }
-    }
-  }
-  // Center dot
-  for (let dy = -2; dy <= 2; dy++)
-    for (let dx = -2; dx <= 2; dx++)
-      spx(img, cx+dx, cy+dy, 200, 240, 238, 220);
-  return img;
+function ceiling(x, y) {
+  return shade(38, 44, 54, grain(x, y) * 0.6 + bevel(x % 64, y % 64, 64, 64) * 0.6);
 }
 
-// ── export ─────────────────────────────────────────────────────────────────────
+// ── sprites (coordinates are -1..1 around the centre) ──────────────────────────
+
+const glow = (d, r) => Math.max(0, 1 - d / r);
+
+function sprite(fn) {
+  return make((x, y) => fn((x - S / 2) / (S / 2), (y - S / 2) / (S / 2), x, y));
+}
+
+const wanderer = sprite((u, v, x, y) => {
+  const d = Math.hypot(u, v);
+  const core = glow(d, 0.34) ** 0.5;
+  const halo = glow(d, 0.95) ** 2;
+  const swirl = noise(x, y, 12);
+  return [60 + core * 190, 190 + core * 65, 190 + core * 60,
+          255 * Math.min(1, core * 1.6 + halo * (0.6 + swirl))];
+});
+
+const observer = sprite((u, v) => {
+  const head = Math.hypot(u / 0.17, (v + 0.55) / 0.2);
+  const half = 0.1 + Math.max(0, v + 0.3) * 0.2;
+  const body = v > -0.38 && v < 0.95 ? Math.abs(u) / half : 9;
+  const shape = Math.min(head, body);
+  const eye = Math.min(Math.hypot(u - 0.07, v + 0.57), Math.hypot(u + 0.07, v + 0.57));
+  if (eye < 0.035) return [235, 255, 250, 255];
+  if (shape < 0.82) return [6, 12, 18, 255];
+  if (shape < 1) return [90, 210, 205, 255];
+  return [60, 180, 180, 150 * glow(shape - 1, 0.9) ** 2];
+});
+
+const echo = sprite((u, v, x, y) => {
+  const d = Math.min(Math.hypot(u / 0.2, (v + 0.45) / 0.22), Math.hypot(u / 0.34, (v - 0.22) / 0.52));
+  const scan = y % 6 < 3 ? 1 : 0.45;
+  return [150, 225, 225, 220 * glow(d, 1.25) ** 0.7 * scan * (0.6 + noise(x, y, 16) * 0.6)];
+});
+
+const resonator = sprite((u, v) => {
+  const d = Math.hypot(u, v), ang = Math.atan2(v, u);
+  const ring = Math.max(glow(Math.abs(d - 0.62), 0.09), glow(Math.abs(d - 0.34), 0.06));
+  const spoke = d < 0.85 && d > 0.2 ? glow(Math.abs(Math.sin(ang * 3)), 0.12) * 0.7 : 0;
+  const core = glow(d, 0.16) ** 0.5;
+  const halo = glow(d, 1) ** 2 * 0.45;
+  return [80 + core * 170, 220 + core * 35, 215 + core * 40, 255 * Math.min(1, ring + spoke + core + halo)];
+});
 
 export function loadTextures() {
   return {
-    walls: [
-      null,              // 0 = empty
-      makeConcrete(),    // 1 = concrete
-      makeTealTrim(),    // 2 = teal
-      makeBioVein(),     // 3 = bio-vein
-      makeSymbolPanel(), // 4 = symbol
-    ],
-    door:      makeDoor(),
-    wanderer:  makeWanderer(),
-    observer:  makeObserver(),
-    echo:      makeEcho(),
-    resonator: makeResonator(),
+    walls: [null, make(concrete), make(tealPanel), make(bioVein), make(symbolPanel)],
+    door: make(door),
+    floor: make(floor),
+    ceiling: make(ceiling),
+    wanderer, observer, echo, resonator,
   };
 }
