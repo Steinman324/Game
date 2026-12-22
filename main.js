@@ -10,7 +10,8 @@ import { castWalls, applyResonatorPulse, commitFrame } from './engine/raycaster.
 import { drawSpritesToBuffer } from './engine/sprites.js';
 import { drawHUD, drawMenu, drawPause, drawDocument, drawPrompt, drawWin, drawDisplacedOverlay } from './engine/hud.js';
 import { createLog, addEntry, drawLogOverlay } from './engine/log.js';
-import { initAudio, setVolume, updateDroneFreq, playScanSuccess, playDisplacement, playScanTick } from './engine/audio.js';
+import { initAudio, setVolume, updateSoundscape, playScanSuccess, playDisplacement, playScanTick,
+         playStep, playDoor, playShutter, playLift, playPaper } from './engine/audio.js';
 import { loadSave, writeSave, clearSave } from './engine/save.js';
 import { loadTextures } from './assets/textures.js';
 
@@ -114,32 +115,43 @@ function play(delta, keys) {
 
   InputState.mouseDX *= settings.sensitivity;
   InputState.mouseDY *= settings.sensitivity;
+  const stride = Math.floor(player.bobTimer / Math.PI);
+  const before = { x: player.x, y: player.y };
   updatePlayer(player, mapState, delta);
+  if (Math.floor(player.bobTimer / Math.PI) !== stride
+      && Math.hypot(player.x - before.x, player.y - before.y) > 0.005) playStep();
   updateAnchor(player, mapState);
+  const doors = Object.values(mapState.doors);
+  const doorStates = doors.map(d => d.state);
   updateDoors(mapState, player, delta);
+  doors.forEach((d, i) => {
+    if (d.state === doorStates[i]) return;
+    if (d.state === Config.DOOR_OPENING) playDoor(player, d, true);
+    if (d.state === Config.DOOR_CLOSING) playDoor(player, d, false);
+  });
   updateAnomalies(anomalies, player, mapState, delta, totalTime);
+  const gateWasOpen = mapState.gateOpen;
   updateGate(mapState, anomalies, player, delta);
+  if (mapState.gateOpen !== gateWasOpen) playShutter(player, mapState.floor.gate.cells[0], mapState.gateOpen);
   checkTriggers(mapState, player.x, player.y, text => { fired.add(text); addEntry(log, text); });
 
   const target = interactable();
   if (target && keys.has('KeyE')) {
     if (target.doc) {
       openDoc = target.doc;
+      playPaper();
       if (!read.has(openDoc.id)) { read.add(openDoc.id); addEntry(log, `${openDoc.title}\n${openDoc.text}`); }
       state = 'READING';
       InputState.scanHeld = false;
       save();
     } else {
       enterFloor(target.lift.to);
+      playLift();
       save();
     }
     return;
   }
   updateScan(delta);
-
-  const resonator = anomalies.find(a => a.type === 'RESONATOR');
-  updateDroneFreq(resonator ? Math.hypot(resonator.x - player.x, resonator.y - player.y) : Infinity,
-                  Config.RESONATOR_RANGE, Config.BASE_DRONE_HZ);
 
   if (player.signal <= 0) {
     state = 'DISPLACED';
@@ -189,6 +201,7 @@ function update(delta) {
       if (go) { clearSave(); hasSave = false; newGame(); state = 'MENU'; }
       break;
   }
+  updateSoundscape(player, anomalies, delta, state === 'PLAYING');
   if (state !== 'PLAYING') { InputState.mouseDX = 0; InputState.mouseDY = 0; InputState.scanHeld = false; }
 }
 

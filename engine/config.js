@@ -58,9 +58,6 @@ export const Config = {
   DOOR_TRIGGER_RANGE: 2.2,
   DOOR_OPEN_TIME: 3.0,
 
-  // Audio
-  BASE_DRONE_HZ: 82,
-  DRONE_PROXIMITY_SCALE: 45,
 
   // Timing
   DELTA_CAP: 0.1,
